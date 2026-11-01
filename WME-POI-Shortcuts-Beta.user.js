@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            WME POI Shortcuts Beta
 // @namespace       https://greasyfork.org/users/1087400
-// @version         2026.10.29.001
+// @version         2026.11.01.011
 // @description     Various UI changes to make editing faster and easier.
 // @author          kid4rm90s & copilot
 // @include         /^https:\/\/(www|beta)\.waze\.com\/(?!user\/)(.{2,6}\/)?editor\/?.*$/
@@ -18,8 +18,10 @@
 // @run-at          document-end
 // @require         https://cdn.jsdelivr.net/npm/@turf/turf@7/turf.min.js
 // @require         https://greasyfork.org/scripts/560385/code/WazeToastr.js
-// @require         https://greasyfork.org/scripts/523706/code/Link%20Enhancer.js
 // @require         https://cdn.jsdelivr.net/gh/TheEditorX/wme-sdk-plus@0b212bcaddf3e7983b28b220d120e0dd687a74d1/wme-sdk-plus.js
+// @exclude         https://greasyfork.org/scripts/523706/code/Link%20Enhancer.js
+// @exclude file:///E:/My%20Drive/Waze_Map_editor/Tampermonkey/Github_local/Google-Link-Enhancer%20(kid4rm90s%20fork)/Google%20Link%20Enhancer%20(kid4rm90s%20fork).js
+// @require         https://raw.githubusercontent.com/kid4rm90s/Google-Link-Enhancer-kid4rm90s-fork-/master/Google%20Link%20Enhancer%20(kid4rm90s%20fork).js
 // @connect raw.githubusercontent.com
 // @downloadURL https://raw.githubusercontent.com/kid4rm90s/WME-POI-Shortcuts/LegacyShortcuts/WME-POI-Shortcuts-Beta.user.js
 // @updateURL https://raw.githubusercontent.com/kid4rm90s/WME-POI-Shortcuts/LegacyShortcuts/WME-POI-Shortcuts-Beta.user.js
@@ -27,7 +29,7 @@
 // ==/UserScript==
 
 /* commit hash for version 1.4.1 : 0b212bcaddf3e7983b28b220d120e0dd687a74d1 ; added on 2026.7.31*/
-/* global WazeToastr, wmeSdkPlus, GoogleLinkEnhancer */
+/* global WazeToastr, initWmeSdkPlus, GoogleLinkEnhancer */
 /* services icon is referenced from WME-Place-Harmonizer (https://greasyfork.org/en/scripts/28690-wme-place-harmonizer) written by WMEPH Development Group */
 
 (function () {
@@ -35,6 +37,10 @@
 
   const updateMessage = `
       <strong>WHAT'S NEW :-</strong><br><br>
+      + Beta now runs on the WME SDK <b>async mode</b> (mode: 'async') — every SDK read/write is awaited<br>
+      + Hazard shortcuts turn the hazard layers on through the SDK and fire faster<br>
+      + Sidebar tab and brand buttons wait for the SDK instead of reading stale data<br>
+      + Shortcut registration is awaited, so key conflicts are detected reliably<br>
       + New shortcut: <b>Create Map Comment Area</b> — draw an area and get a map comment<br>
       + New shortcut: <b>Create Map Comment Area using Drawline</b> — draw a line, a corridor area is built from it<br>
       + Set the corridor width in the POI Shortcuts sidebar tab (Map Comment → Line width)<br>
@@ -54,6 +60,8 @@
 
   // Global SDK instance — assigned in initScript() after SDK_INITIALIZED resolves
   let wmeSDK;
+  // Synchronous SDK instance patched by wme-sdk-plus; only its added methods are used.
+  let sdkPlusSDK = null;
   const settings = {};
 
   // Gas Station Brand Names for Nepal and Pakistan
@@ -326,16 +334,38 @@
     return GENERAL_SERVICES;
   }
 
-  // Debounce utility to prevent excessive function calls
+  // Debounce utility to prevent excessive function calls.
+  // Callbacks may be async (SDK async mode), so the result is always settled.
   function debounce(func, wait) {
     let timeout;
     return function executedFunction(...args) {
       const later = () => {
         clearTimeout(timeout);
-        func(...args);
+        safeAsync(func)(...args);
       };
       clearTimeout(timeout);
       timeout = setTimeout(later, wait);
+    };
+  }
+
+  /**
+   * Wrap a function so a rejected promise never escapes as an unhandled rejection.
+   * Needed because SDK async-mode methods return promises and the SDK event bus only
+   * catches synchronous errors thrown by handlers.
+   * @param {Function} fn function to wrap
+   * @returns {Function} wrapped function returning a promise that never rejects
+   */
+  function safeAsync(fn) {
+    return function safeAsyncWrapper(...args) {
+      try {
+        const result = fn.apply(this, args);
+        return Promise.resolve(result).catch((error) => {
+          Logger.error(`Unhandled error in ${fn.name || 'async callback'}:`, error);
+        });
+      } catch (error) {
+        Logger.error(`Unhandled error in ${fn.name || 'async callback'}:`, error);
+        return Promise.resolve();
+      }
     };
   }
 
@@ -357,7 +387,6 @@
   const RETRY_INJECTION_DELAY = 100;
   const BRAND_BUTTON_RETRY_DELAY = 150;
   const SCRIPT_UPDATE_MONITOR_DELAY = 250;
-  const UI_ELEMENT_WAIT_DELAY = 50;
   const MAX_RETRY_ATTEMPTS = 20; // Prevent infinite recursion
 
   // Logging utility with consistent prefixes
@@ -677,20 +706,112 @@
     }
   }
 
+  // --- PIE coexistence ------------------------------------------------------
+  // WME PIE @requires its own forked GLE (greasyfork 569692) and keeps the instance in
+  // its own IIFE scope, so GLE.disable() is unreachable from here. PIE does expose its
+  // "Enable Google Link Enhancer" checkbox (id "_cbEnableGLE" — ours is "_cbEnableGLEFork",
+  // because the duplicate id made getElementById() return whichever tab pane rendered
+  // first, so the two scripts could end up toggling each other's GLE). Its change handler
+  // calls GLE.enable()/GLE.disable(), and the generic .pieSettingsCheckbox handler
+  // persists EnableGLE in localStorage.WMEPIE_Settings. Flipping that checkbox is
+  // therefore the supported way to stand PIE's copy down while ours is active.
+  let pieGleSuppressed = false;
+
+  function setPieGleEnabled(enabled) {
+    const pieCb = document.getElementById('_cbEnableGLE');
+    if (!pieCb || pieCb.disabled) return false; // PIE not loaded / control not ready
+    if (pieCb.checked === enabled) return true; // already in the wanted state
+    pieCb.checked = enabled;
+    pieCb.dispatchEvent(new Event('change', { bubbles: true }));
+    return true;
+  }
+
+  function suppressPieGle(attempt = 0) {
+    if (setPieGleEnabled(false)) {
+      if (!pieGleSuppressed) {
+        pieGleSuppressed = true;
+        Logger.info("PIE's Google Link Enhancer disabled (POI Shortcuts GLE is active).");
+      }
+      return;
+    }
+    // PIE builds its sidebar tab asynchronously; retry for ~15 s then give up quietly.
+    if (attempt < 15) setTimeout(() => suppressPieGle(attempt + 1), 1000);
+  }
+
+  function restorePieGle() {
+    if (!pieGleSuppressed) return; // never re-enable a GLE the user turned off themselves
+    pieGleSuppressed = false;
+    setPieGleEnabled(true);
+  }
+
+  // Single place that flips our Google Link Enhancer on or off. Called from the panel
+  // checkbox and from the Layers-tab checkbox, so the panel toggle, the persisted
+  // setting, GLE's own state (which also ticks/untick the layer checkbox) and PIE
+  // coexistence can never drift apart.
+  function setGleEnabled(enabled, source) {
+    const on = !!enabled;
+    const cb = document.getElementById('_cbEnableGLEFork');
+    if (cb && cb.checked !== on) cb.checked = on;
+    gleEnabled = on;
+    try {
+      localStorage.setItem('wme-poi-shortcuts-gle-enabled', JSON.stringify(on));
+    } catch (e) { /* ignore quota errors */ }
+    if (GLE && typeof GLE.enable === 'function') {
+      Promise.resolve(on ? GLE.enable() : GLE.disable())
+        .catch((e) => Logger.warn(`GLE ${on ? 'enable' : 'disable'} failed (from ${source}):`, e));
+    }
+    if (on) suppressPieGle(); else restorePieGle();
+  }
+
+  /**
+   * Keyboard-shortcut entry point: flip the Google Link Enhancer (and with it the
+   * GLE-fork layer checkbox, the panel toggle and the persisted setting).
+   * Read from GLE itself, not the module flag, so it stays correct when the state was
+   * changed from the Layers tab.
+   */
+  function toggleGleFromShortcut() {
+    const current = GLE && typeof GLE.enabled === 'boolean' ? GLE.enabled : gleEnabled;
+    const next = !current;
+    setGleEnabled(next, 'the keyboard shortcut');
+    Logger.info(`Google Link Enhancer ${next ? 'enabled' : 'disabled'} from the keyboard shortcut`);
+    try {
+      WazeToastr.Alerts.info('POI Shortcut', `<b>Google Link Enhancer</b> ${next ? 'enabled' : 'disabled'}`, false, false, 1500);
+    } catch (e) { Logger.warn('WazeToastr.Alerts.info failed:', e); }
+  }
+
   async function initScript() {
-    // initialize the sdk with your script id and script name
-    const wmeSdk = await getWmeSdk({ scriptId: 'wme-poi', scriptName: 'WME POI Shortcuts' });
-    const sdkPlus = await initWmeSdkPlus(wmeSdk);
-    wmeSDK = sdkPlus || wmeSdk;
-    console.log(`${scriptName} SDK+ initialized successfully`);
-    
-    const onReady = () => {
-      // Load saved shortcut settings (migrates legacy keys on first call)
-      loadShortcutSettings(true);
-      // Setup custom shortcuts after WME is ready
-      setupShortcuts(wmeSDK);
-      // Register script sidebar tab for venue dropdown
-      registerSidebarScriptTab(wmeSDK);
+    // Initialize the SDK in async mode. Every module method (except Events and
+    // Errors) then returns a Promise, so all SDK reads/mutations are awaited.
+    const wmeSdk = getWmeSdk({ mode: 'async', scriptId: 'wme-poi', scriptName: 'WME POI Shortcuts' });
+
+    // wme-sdk-plus checks `sdk.State.isInitialized()` synchronously, which is a
+    // truthy Promise in async mode, so it never waits on its own. Wait here first.
+    try {
+      if (!(await wmeSdk.State.isInitialized())) {
+        await wmeSdk.Events.once({ eventName: 'wme-initialized' });
+      }
+    } catch (e) {
+      Logger.warn('Waiting for wme-initialized failed; continuing:', e);
+    }
+
+    // wme-sdk-plus is NOT installed here: its DataModel.PermanentHazards hook works by
+    // driving WME's draw menu (it adds a throwaway hazard to capture the PermanentHazard /
+    // AddPermanentHazard constructors), so it needs the drawer rendered. It is installed on
+    // first use instead — see _ensureSdkPlus().
+    wmeSDK = wmeSdk;
+    console.log(`${scriptName} initialized (async mode)`);
+
+    const onReady = async () => {
+      try {
+        // Load saved shortcut settings (migrates legacy keys on first call)
+        loadShortcutSettings(true);
+        // Setup custom shortcuts after WME is ready
+        await setupShortcuts(wmeSDK);
+        // Register script sidebar tab for venue dropdown
+        await registerSidebarScriptTab(wmeSDK);
+      } catch (e) {
+        Logger.error('Initialization failed:', e);
+      }
       // Check for initial venue selection and inject swap button if needed
       setTimeout(() => {
         debouncedInjectButtonStation(wmeSDK);
@@ -698,9 +819,14 @@
         debouncedInjectServicesPanel(wmeSDK);
         debouncedInjectPOITranslateButton(wmeSDK);
       }, 500); // Small delay to ensure UI is fully loaded
+
+      // Warm up wme-sdk-plus in the background so the first school zone does not have to
+      // wait for the draw-menu automation. A failure here is harmless: _createSchoolZone()
+      // re-runs _ensureSdkPlus() on demand.
+      setTimeout(safeAsync(_ensureSdkPlus), 1500);
     };
 
-    if (wmeSDK.State.isReady) {
+    if (await wmeSDK.State.isReady()) {
       onReady();
     } else {
       wmeSDK.Events.once({ eventName: 'wme-ready' }).then(onReady);
@@ -739,7 +865,8 @@
         GLE.showTempClosedPOIs = gleConfig.showTempClosedPOIs;
 
         if (gleConfig.enabled) {
-          GLE.enable();
+          await Promise.resolve(GLE.enable());
+          suppressPieGle();
         }
       } catch (gleError) {
         console.error('[WME POI Shortcuts] Error initializing GoogleLinkEnhancer:', gleError);
@@ -748,12 +875,28 @@
     } else {
       console.warn('[WME POI Shortcuts] GoogleLinkEnhancer library failed to load. Link validation features will be unavailable.');
     }
+
+    // The GLE-fork checkbox in the Layers tab and the panel toggle are two views of the
+    // same switch. enable()/disable() already tick/untick the layer checkbox; this covers
+    // the other direction. Comparing against GLE.enabled swallows the echo of our own
+    // programmatic change, so the two never ping-pong.
+    if (GLE && typeof GoogleLinkEnhancer !== 'undefined') {
+      wmeSdk.Events.on({
+        eventName: 'wme-layer-checkbox-toggled',
+        eventHandler: (evt) => {
+          if (!evt || evt.name !== GoogleLinkEnhancer.LAYER_NAME) return;
+          const checked = !!evt.checked;
+          if (GLE.enabled === checked) return;
+          setGleEnabled(checked, 'the Layers tab');
+        }
+      });
+    }
     // query the WME data model
     // Example: Get the currently selected segment if available
-    const selection = wmeSDK.Editing.getSelection();
+    const selection = await wmeSDK.Editing.getSelection();
     let mySegment;
     if (selection && selection.objectType === 'segment' && selection.ids && selection.ids.length === 1) {
-      mySegment = wmeSDK.DataModel.Segments.getById({ segmentId: selection.ids[0] });
+      mySegment = await wmeSDK.DataModel.Segments.getById({ segmentId: selection.ids[0] });
       if (mySegment && mySegment.isAtoB) {
         // do something
       }
@@ -787,26 +930,26 @@
     });
     wmeSDK.Events.on({
       eventName: 'wme-feature-editor-opened',
-      eventHandler: (payload) => {
+      eventHandler: safeAsync(async (payload) => {
         // Fires for EVERY hazard type (toll booth, camera, curve...), so filter to
         // permanent hazards first and let the injector confirm it is a school zone.
         if (!payload || payload.featureType !== 'permanentHazard') return;
         // No fixed delay: the injector watches for the panel to mount and injects the
         // moment it does, so a timeout here only added latency to the common case.
-        injectSchoolZoneSchedulePanel(wmeSDK);
-      },
+        await injectSchoolZoneSchedulePanel(wmeSDK);
+      }),
     });
 
     wmeSDK.Events.on({
       eventName: 'wme-selection-changed',
-      eventHandler: () => {
-        const currentSelection = wmeSDK.Editing.getSelection();
+      eventHandler: safeAsync(async () => {
+        const currentSelection = await wmeSDK.Editing.getSelection();
 
         // School zones are permanent hazards, not venues — handle them before the
         // venue-only guard below, which returns early for everything else.
         // The editor-opened event may fire before the panel mounts, so also retry here.
         if (currentSelection && currentSelection.objectType === 'permanentHazard') {
-          injectSchoolZoneSchedulePanel(wmeSDK);
+          await injectSchoolZoneSchedulePanel(wmeSDK);
           return;
         }
 
@@ -829,8 +972,8 @@
         debouncedInjectPOITranslateButton(wmeSDK);
 
         // Handle edit address for residential venues if setting is enabled
-        handleEditAddressForRPP(wmeSDK);
-      },
+        await handleEditAddressForRPP(wmeSDK);
+      }),
     });
   }
 
@@ -864,6 +1007,31 @@
   }
 
   // --- UI Builders ---
+  // Cached SDK lookups. SDK async mode forces these getters to be awaited, but the
+  // HTML builders below are synchronous, so the values are fetched once up front.
+  const _venueCategoryNames = { main: new Map(), sub: new Map() };
+  let _cachedMaxAllowedLockRank = null;
+
+  /**
+   * Fetch localized venue category names once and cache them for buildItemList().
+   * @returns {Promise<void>}
+   */
+  async function loadVenueCategoryNames() {
+    try {
+      const mainCategories = (await wmeSDK.DataModel.Venues.getVenueMainCategories()) || [];
+      mainCategories.forEach((cat) => {
+        _venueCategoryNames.main.set(cat.id, cat.localizedName);
+      });
+
+      const subCategories = (await wmeSDK.DataModel.Venues.getVenueSubCategories()) || [];
+      subCategories.forEach((sub) => {
+        _venueCategoryNames.sub.set(sub.subCategoryId, sub.localizedName);
+      });
+    } catch (e) {
+      Logger.warn('Failed to fetch SDK localized venue categories:', e);
+    }
+  }
+
   function buildItemList(itemNumber) {
     // Categories and subcategories as per latest WME spec with icon mappings
     const VENUE_CATEGORIES = [
@@ -954,25 +1122,11 @@
       },
     ];
 
-    // Get localized names from SDK (already translated to editor's language)
-    let mainCategoryMap = new Map();
-    let subCategoryMap = new Map();
-
-    try {
-      // Fetch main categories from SDK with localized names
-      const mainCategories = wmeSDK.DataModel.Venues.getVenueMainCategories() || [];
-      mainCategories.forEach((cat) => {
-        mainCategoryMap.set(cat.id, cat.localizedName);
-      });
-
-      // Fetch sub-categories from SDK with localized names
-      const subCategories = wmeSDK.DataModel.Venues.getVenueSubCategories() || [];
-      subCategories.forEach((sub) => {
-        subCategoryMap.set(sub.subCategoryId, sub.localizedName);
-      });
-    } catch (e) {
-      Logger.warn('Failed to fetch SDK localized venue categories:', e);
-    }
+    // Get localized names from SDK (already translated to editor's language).
+    // The maps are filled once by loadVenueCategoryNames() because SDK async mode
+    // makes the category getters asynchronous, while this builder must stay sync.
+    let mainCategoryMap = _venueCategoryNames.main;
+    let subCategoryMap = _venueCategoryNames.sub;
 
     // Helper function to get localized name with fallback to category ID
     const getLocalizedCategoryName = (categoryId) => mainCategoryMap.get(categoryId) || categoryId;
@@ -1008,13 +1162,26 @@
    * @returns {number}
    */
   function _getMaxAllowedLockRank() {
-    try {
-      const userInfo = wmeSDK && wmeSDK.State && wmeSDK.State.getUserInfo();
-      if (userInfo && typeof userInfo.rank === 'number' && !isNaN(userInfo.rank)) {
-        return Math.max(0, Math.min(userInfo.rank, 5));
-      }
-    } catch (e) { /* user info not ready — use fallback */ }
+    if (typeof _cachedMaxAllowedLockRank === 'number') {
+      return _cachedMaxAllowedLockRank;
+    }
     return 4;
+  }
+
+  /**
+   * Refresh the cached maximum assignable lock rank from the SDK.
+   * SDK async mode makes State.getUserInfo() asynchronous, so this runs during init.
+   * @returns {Promise<void>}
+   */
+  async function refreshMaxAllowedLockRank() {
+    try {
+      const userInfo = await wmeSDK.State.getUserInfo();
+      if (userInfo && typeof userInfo.rank === 'number' && !isNaN(userInfo.rank)) {
+        _cachedMaxAllowedLockRank = Math.max(0, Math.min(userInfo.rank, 5));
+      }
+    } catch (e) {
+      /* user info not ready — keep the fallback */
+    }
   }
 
   /**
@@ -1194,7 +1361,7 @@
     html += `
     <div class="wme-poi-setting">
       <label>
-        <input type="checkbox" id="_cbEnableGLE" ${GLE && GLE.enabled ? 'checked' : ''} /> Enable Google Link Enhancer
+        <input type="checkbox" id="_cbEnableGLEFork" ${GLE && GLE.enabled ? 'checked' : ''} /> Enable Google Link Enhancer
       </label>
     </div>
     <div class="wme-poi-setting">
@@ -1376,10 +1543,10 @@
    * @param geometry A GeoJSON Polygon geometry.
    * @returns The nearest school's name, or an empty string if none is found.
    */
-  function _findNearestSchoolName(geometry) {
+  async function _findNearestSchoolName(geometry) {
     var schoolName = '';
     try {
-      var allVenues = wmeSDK.DataModel.Venues.getAll();
+      var allVenues = await wmeSDK.DataModel.Venues.getAll();
       var schools = allVenues.filter(function (venue) {
         return venue.categories && venue.categories.some(function (cat) { return cat === 'SCHOOL' || cat === 'COLLEGE_UNIVERSITY'; });
       });
@@ -1413,14 +1580,96 @@
     return schoolName;
   }
 
+  // sdk-plus's DataModel.PermanentHazards hook installs by DRIVING WME's draw menu: it looks
+  // up "#drawer wz-menu > wz-menu-sub-menu:nth-child(3) > wz-menu-item:nth-of-type(2)",
+  // adds a throwaway hazard and captures the PermanentHazard / AddPermanentHazard
+  // constructors. It can therefore only succeed once the drawer menu is rendered, which is
+  // why installation is deferred to first use and retried instead of running at startup.
+  const _SCZ_DRAW_MENU_ITEM = '#drawer wz-menu > wz-menu-sub-menu:nth-child(3) > wz-menu-item:nth-of-type(2)';
+  let sdkPlusInstallPromise = null;
+
+  function _sleep(ms) {
+    return new Promise(function (resolve) { setTimeout(resolve, ms); });
+  }
+
+  /**
+   * Install the two wme-sdk-plus hooks school zones need, if not already installed.
+   * Only these two are requested: the other hooks patch WME internals this script never
+   * uses, and a single failing one aborts installAllHooks() before addSchoolZone is added.
+   * @returns {Promise<Object|null>} The patched SDK, or null when unavailable.
+   */
+  async function _ensureSdkPlus() {
+    if (sdkPlusSDK && typeof sdkPlusSDK.DataModel?.PermanentHazards?.addSchoolZone === 'function') {
+      return sdkPlusSDK;
+    }
+    if (sdkPlusInstallPromise) return await sdkPlusInstallPromise;
+
+    sdkPlusInstallPromise = (async function () {
+      // Give the drawer menu a chance to render before sdk-plus tries to click it.
+      for (var wait = 0; wait < 20; wait++) {
+        if (document.querySelector(_SCZ_DRAW_MENU_ITEM)) break;
+        await _sleep(300);
+      }
+      if (!document.querySelector(_SCZ_DRAW_MENU_ITEM)) {
+        Logger.warn('School zone draw menu item not found (' + _SCZ_DRAW_MENU_ITEM + '); wme-sdk-plus may fail to initialize.');
+      }
+
+      var bases = [wmeSDK];
+      try {
+        var syncBase = getWmeSdk({ scriptId: 'wme-poi-sdkplus', scriptName: 'WME POI Shortcuts (sdk-plus)' });
+        if (!syncBase.State.isInitialized()) {
+          await syncBase.Events.once({ eventName: 'wme-initialized' });
+        }
+        bases.push(syncBase);
+      } catch (e) {
+        Logger.warn('Could not create the synchronous sdk-plus instance:', e);
+      }
+
+      for (var a = 0; a < bases.length; a++) {
+        try {
+          var patched = (await initWmeSdkPlus(bases[a], { hooks: ['Events', 'DataModel.PermanentHazards'] })) || bases[a];
+          if (typeof patched.DataModel?.PermanentHazards?.addSchoolZone === 'function') {
+            sdkPlusSDK = patched;
+            Logger.info('wme-sdk-plus installed: addSchoolZone available.');
+            return sdkPlusSDK;
+          }
+          Logger.warn('wme-sdk-plus ran but addSchoolZone is still missing.');
+        } catch (e) {
+          Logger.warn('wme-sdk-plus install failed:', e);
+        }
+      }
+
+      sdkPlusInstallPromise = null; // allow another attempt later
+      Logger.warn('School zone creation is unavailable: wme-sdk-plus (addSchoolZone) could not be installed.');
+      return null;
+    })();
+
+    return await sdkPlusInstallPromise;
+  }
+
+  /**
+   * wme-sdk-plus adds `addSchoolZone` by assigning it onto the SDK module objects, so the
+   * patched instance is held separately and consulted just for the methods sdk-plus adds.
+   * @returns {Function|null} Bound addSchoolZone, or null when sdk-plus is unavailable.
+   */
+  function _getAddSchoolZoneFn() {
+    var ph = sdkPlusSDK && sdkPlusSDK.DataModel && sdkPlusSDK.DataModel.PermanentHazards;
+    return ph && typeof ph.addSchoolZone === 'function' ? ph.addSchoolZone.bind(ph) : null;
+  }
+
   /**
    * Creates a school zone with the given geometry, auto-naming it after the nearest school.
    * @param geometry A GeoJSON Polygon geometry.
-   * @returns The ID of the newly created school zone.
+   * @returns {Promise<number>} The ID of the newly created school zone.
    */
-  function _createSchoolZone(geometry) {
-    var schoolName = _findNearestSchoolName(geometry);
-    var schoolZoneId = wmeSDK.DataModel.PermanentHazards.addSchoolZone({
+  async function _createSchoolZone(geometry) {
+    await _ensureSdkPlus();
+    var addSchoolZone = _getAddSchoolZoneFn();
+    if (!addSchoolZone) {
+      throw new Error('School zone creation is unavailable: wme-sdk-plus (addSchoolZone) could not be installed.');
+    }
+    var schoolName = await _findNearestSchoolName(geometry);
+    var schoolZoneId = await addSchoolZone({
       geometry: geometry,
       name: schoolName,
       speedLimit: schoolZoneSpeedLimit,
@@ -1433,7 +1682,7 @@
         : '<b>School Zone</b> created successfully', false, false, 2500);
     } catch (e) { Logger.warn('WazeToastr.Alerts.success failed:', e); }
     // Apply the saved schedule shortly after creation so WME finishes adding the hazard
-    setTimeout(function () { applySchoolZoneSchedule(schoolZoneId); }, 600);
+    setTimeout(safeAsync(function () { return applySchoolZoneSchedule(schoolZoneId); }), 600);
     return schoolZoneId;
   }
 
@@ -1617,11 +1866,11 @@
    * PermanentHazards exposes read-only methods (getAll/getById/getAllCameras) —
    * there is no SDK setter for scheduleId, which is why the schedule itself is
    * still written through the DOM dialog. This is used to verify the result.
-   * @returns {Object|null} The SchoolZone, or null if not a readable school zone.
+   * @returns {Promise<Object|null>} The SchoolZone, or null if not a readable school zone.
    */
-  function _sczGetSchoolZone(hazardId) {
+  async function _sczGetSchoolZone(hazardId) {
     try {
-      const hazard = wmeSDK.DataModel.PermanentHazards.getById({ hazardId: Number(hazardId) });
+      const hazard = await wmeSDK.DataModel.PermanentHazards.getById({ hazardId: Number(hazardId) });
       if (!hazard || hazard.type !== 'SCHOOL_ZONE') return null;
       return hazard;
     } catch (e) {
@@ -1645,7 +1894,7 @@
     const deadline = Date.now() + 6000;
     let lastSeen = '<unread>';
     while (Date.now() < deadline) {
-      const zone = _sczGetSchoolZone(hazardId);
+      const zone = await _sczGetSchoolZone(hazardId);
       if (zone) {
         lastSeen = zone.scheduleId === null ? 'null' : String(zone.scheduleId);
         if (zone.scheduleId !== null && zone.scheduleId !== undefined && String(zone.scheduleId) !== '') {
@@ -1727,16 +1976,16 @@
    * @param {string} nameFilter - Optional name substring to search for.
    * @returns {Promise<Array<{id: string, name: string, usageCount: number}>>}
    */
-  function _sczFetchSchedules(nameFilter) {
-    return new Promise(function (resolve) {
-      let countryId = '';
-      try {
-        const top = wmeSDK.DataModel.Countries.getTopCountry();
-        if (top && top.id !== undefined) countryId = String(top.id);
-      } catch (e) {
-        _sczLog('api', 'could not read top country: ' + e.message, false);
-      }
+  async function _sczFetchSchedules(nameFilter) {
+    let countryId = '';
+    try {
+      const top = await wmeSDK.DataModel.Countries.getTopCountry();
+      if (top && top.id !== undefined) countryId = String(top.id);
+    } catch (e) {
+      _sczLog('api', 'could not read top country: ' + e.message, false);
+    }
 
+    return new Promise(function (resolve) {
       // WME serves the same API on both hosts; mirror the current environment.
       const host = /beta\.waze\.com/.test(location.hostname) ? 'beta.waze.com' : 'www.waze.com';
       const url = 'https://' + host + '/row-Descartes/app/v1/Features/Schedules' +
@@ -1815,9 +2064,9 @@
   }
 
   /** Current country id, or '' when unavailable. Schedules are country-scoped. */
-  function _sczCountryId() {
+  async function _sczCountryId() {
     try {
-      const top = wmeSDK.DataModel.Countries.getTopCountry();
+      const top = await wmeSDK.DataModel.Countries.getTopCountry();
       return top && top.id !== undefined ? String(top.id) : '';
     } catch (e) {
       return '';
@@ -1848,7 +2097,7 @@
    * @returns {Promise<boolean>} True when a choice is stored and usable.
    */
   async function _sczChooseSchedule(force) {
-    const countryId = _sczCountryId();
+    const countryId = await _sczCountryId();
 
     // Reuse the saved choice only when it belongs to the country we are in now.
     const haveValidChoice = schoolZoneScheduleResolvedId &&
@@ -1971,7 +2220,7 @@
     }
 
     // Confirm the target is really a school zone before touching the UI.
-    const existingZone = _sczGetSchoolZone(schoolZoneId);
+    const existingZone = await _sczGetSchoolZone(schoolZoneId);
     if (!existingZone) {
       _sczLog('start', 'hazard ' + schoolZoneId + ' is not a readable school zone, skipping', false);
       return false;
@@ -1999,13 +2248,13 @@
       if (!addBtn) {
         _sczLog('reselect', 'panel not open, re-selecting the zone');
         try {
-          wmeSDK.Editing.clearSelection();
+          await wmeSDK.Editing.clearSelection();
         } catch (clearErr) {
           _sczLog('reselect', 'clearSelection failed (continuing): ' + clearErr.message, false);
         }
         await new Promise(function (r) { setTimeout(r, 150); });
         try {
-          wmeSDK.Editing.setSelection({ selection: { ids: [Number(schoolZoneId)], objectType: 'permanentHazard' } });
+          await wmeSDK.Editing.setSelection({ selection: { ids: [Number(schoolZoneId)], objectType: 'permanentHazard' } });
         } catch (selErr) {
           _sczLog('reselect', 'setSelection failed: ' + selErr.message, false);
         }
@@ -2093,70 +2342,114 @@
   }
 
   /**
-   * Inject the schedule controls into the school zone's Schedule tab, right below
-   * "Create a schedule". Living in the panel it belongs to beats a sidebar field,
-   * and it is only offered when a school zone is actually selected.
+   * Remove the injected panel and stop any observer still waiting on a previous selection.
+   * Kept as one helper so the "tear down" step can never be run in only half the paths.
    */
-  function injectSchoolZoneSchedulePanel(wmeSDK) {
-    // Drop any previous panel and any observer still waiting on the last selection.
+  function dropSchoolZonePanel() {
     if (sczInjectObserver) {
       try { sczInjectObserver.disconnect(); } catch (e) { /* already gone */ }
       sczInjectObserver = null;
     }
     $('#poi-scz-panel').remove();
+  }
 
-    const selection = wmeSDK.Editing.getSelection();
-    if (!selection || selection.objectType !== 'permanentHazard' || !selection.ids || selection.ids.length !== 1) return;
+  /**
+   * Inject the schedule controls into the school zone's editor, right below the
+   * "Drivers will get alerts based on the schedule" banner. Living in the panel it belongs
+   * to beats a sidebar field, and it is only offered when a school zone is actually
+   * selected.
+   */
+  async function injectSchoolZoneSchedulePanel(wmeSDK) {
+    const selection = await wmeSDK.Editing.getSelection();
 
-    const zone = _sczGetSchoolZone(selection.ids[0]);
-    if (!zone) return; // not a school zone
+    // Only a single permanent hazard can host this panel. Drop any leftover panel first,
+    // then bail — the selection-changed handler relies on this to clean up.
+    if (!selection || selection.objectType !== 'permanentHazard' || !selection.ids || selection.ids.length !== 1) {
+      dropSchoolZonePanel();
+      return;
+    }
 
-    if (tryInjectSchoolZonePanel(wmeSDK)) return;
+    const hazardId = selection.ids[0];
+    const zone = await _sczGetSchoolZone(hazardId);
+    if (!zone) { dropSchoolZonePanel(); return; } // not a school zone
+
+    // The hazard id must travel with the zone: tryInjectSchoolZonePanel()'s scope has no
+    // `selection`, and the panel's Apply button needs the id long after the selection may
+    // have moved.
+
+    // Already showing this zone — leave the panel alone. WME re-fires selection/editor
+    // events on plain re-renders, and tearing the panel down each time made Choose/Apply
+    // flicker and restarted the observer for no reason.
+    const currentPanel = document.getElementById('poi-scz-panel');
+    if (currentPanel && currentPanel.dataset.hazardId === String(hazardId)) return;
+
+    // A different zone (or no panel yet) — rebuild from scratch.
+    dropSchoolZonePanel();
+
+    if (tryInjectSchoolZonePanel(wmeSDK, zone, hazardId)) return;
 
     // Not mounted yet. Rather than polling on a fixed interval — which adds up to ~2s of
     // latency on top of the event delay — watch the DOM and inject the moment the banner
-    // and tab content both exist. WME renders these in a burst, so this fires in the same
-    // frame they appear.
+    // exists. WME renders it in a burst with the tab bar, so this fires in the same frame.
     var deadline = Date.now() + 10000;
-    sczInjectObserver = new MutationObserver(function () {
-      if (sczInjectObserver && tryInjectSchoolZonePanel(wmeSDK)) {
-        sczInjectObserver.disconnect();
-        sczInjectObserver = null;
+    // `settled` closes the observer over its own one-shot state, so a stale callback (this
+    // script may start a new observer on the next event) can never log or disconnect twice.
+    // Without it, every map-redraw mutation after the deadline re-printed "gave up".
+    // `myObserver` (not the module-level variable) is what gets disconnected, so an old
+    // callback can never tear down an observer that a newer call already installed.
+    var settled = false;
+    var myObserver = null;
+    function settle() {
+      if (settled) return;
+      settled = true;
+      try {
+        if (myObserver) myObserver.disconnect();
+      } catch (e) { /* already gone */ }
+      if (sczInjectObserver === myObserver) sczInjectObserver = null;
+    }
+
+    myObserver = new MutationObserver(function () {
+      if (settled) return;
+      if (tryInjectSchoolZonePanel(wmeSDK, zone, hazardId)) {
+        settle();
         return;
       }
       if (Date.now() > deadline) {
-        // Give up quietly: the panel is an enhancement, and a zone with no tab (a hazard
-        // being created before the editor is ready) is a legitimate miss.
-        if (sczInjectObserver) {
-          sczInjectObserver.disconnect();
-          sczInjectObserver = null;
-        }
+        // Give up quietly: the panel is an enhancement, and a zone whose editor is not
+        // rendered (a hazard being created before the editor is ready) is a legitimate miss.
         _sczLog('inject', 'gave up waiting for the schedule panel to mount', false);
+        settle();
       }
     });
-    sczInjectObserver.observe(document.body, { childList: true, subtree: true });
+    sczInjectObserver = myObserver;
+    myObserver.observe(document.body, { childList: true, subtree: true });
   }
 
   /**
    * One injection attempt. Returns true once the panel is in the DOM (or was already).
-   * Kept separate so the MutationObserver can call it on every mutation cheaply.
+   * Kept separate so the MutationObserver can call it on every mutation cheaply; it is
+   * synchronous by design, so the zone read via the (async) SDK is passed in by the caller.
+   * @param {Object} wmeSDK SDK instance.
+   * @param {Object|null} zone SchoolZone read from the SDK, or null when not a school zone.
+   * @param {number|string} hazardId The zone's permanent-hazard id (what the Apply button needs).
    */
-  function tryInjectSchoolZonePanel(wmeSDK) {
-    const selection = wmeSDK.Editing.getSelection();
-    if (!selection || selection.objectType !== 'permanentHazard' || !selection.ids || selection.ids.length !== 1) return true; // nothing to do
+  function tryInjectSchoolZonePanel(wmeSDK, zone, hazardId) {
+    if (!zone) return true; // not a school zone — nothing to do
 
-    const zone = _sczGetSchoolZone(selection.ids[0]);
-    if (!zone) return true; // not a school zone
+    // Already showing this zone's panel — done. This MUST be the first check: on a zone
+    // that already carries a schedule there is no "Create a schedule" button, so the
+    // mounted-state probe below would otherwise keep reporting "not mounted" while our
+    // panel sits in the DOM, and the observer would never settle.
+    const existingPanel = document.getElementById('poi-scz-panel');
+    if (existingPanel && existingPanel.dataset.hazardId === String(hazardId)) return true;
 
-    // Both paths must land in the SAME position or the panel jumps around: anchoring on
-    // the empty-state put it BEFORE the content, anchoring on the card put it AFTER.
-    // The anchor is therefore the school-zone banner, which sits above the tab bar and
-    // exists in both states — the panel goes directly underneath it.
-    const addBtn = _sczDeepQuery(_SCZ.ADD_SCHEDULE);
-    const schedCard = addBtn ? null : _sczDeepQuery(_SCZ.SCHEDULE_CARD);
-    const content = addBtn || schedCard;
+    // The anchor is the school-zone banner, which sits above the tab bar and exists in
+    // both states (with and without a schedule) — the panel goes directly underneath it,
+    // so it never moves when the tab content switches. The tab content is deliberately NOT
+    // required: its testids differ between the empty state and the schedule-card state,
+    // and requiring them is what left this function returning false forever.
     const banner = _sczDeepQuery(_SCZ.BANNER);
-    if (!content || !banner) return false; // not mounted yet — keep watching
+    if (!banner) return false; // not mounted yet — keep watching
 
     // Insert directly below the banner, i.e. between it and the tab bar.
     const host = banner.parentNode;
@@ -2172,6 +2465,9 @@
     const panel = document.createElement('div');
     panel.id = 'poi-scz-panel';
     panel.className = 'poi-scz-panel';
+    // Identifies which zone the panel belongs to, so a re-render for the SAME zone is a
+    // no-op and a re-render for a DIFFERENT zone replaces it.
+    panel.dataset.hazardId = String(hazardId === undefined || hazardId === null ? '' : hazardId);
     panel.innerHTML =
       '<div class="poi-scz-card">' +
         '<div class="poi-scz-card-title">POI Shortcuts — schedule</div>' +
@@ -2207,9 +2503,11 @@
       if (await _sczChooseSchedule(true)) refreshCurrent();
     });
 
-    const hazardId = selection.ids[0];
+    const panelHazardId = hazardId !== undefined && hazardId !== null && hazardId !== ''
+      ? hazardId
+      : (zone && zone.id);
     panel.querySelector('#poi-scz-apply').addEventListener('click', function () {
-      applySchoolZoneSchedule(hazardId);
+      applySchoolZoneSchedule(panelHazardId);
     });
 
     return true;
@@ -2248,7 +2546,10 @@
 
   function _buildHazardCallback(hazardKey, drawMode) {
     return function () {
-      ensureHazardLayersEnabled(_hazardLayerMap[hazardKey], function () {
+      // safeAsync() RETURNS a wrapped function — it must be invoked, otherwise the body
+      // below never runs. (This was the reason every hazard shortcut went silent.)
+      safeAsync(async function () {
+        await ensureHazardLayersEnabled(_hazardLayerMap[hazardKey]);
         if (hazardKey === 'school-zone') {
           // School zone uses SDK drawing + PermanentHazards.addSchoolZone.
           // drawMode: 'polygon' (draw an area) or 'line' (draw a line buffered into a polygon)
@@ -2261,14 +2562,14 @@
             Logger.warn('WazeToastr.Alerts.info failed:', e);
           }
           var drawPromise = isLineMode ? wmeSDK.Map.drawLine() : wmeSDK.Map.drawPolygon();
-          drawPromise.then(function (drawn) {
+          drawPromise.then(async function (drawn) {
             try {
               var geometry = drawn;
               if (isLineMode) {
                 var lineGeometry = drawn.geometry || drawn;
                 geometry = turf.buffer(lineGeometry, schoolZoneWidth / 2, { units: 'meters' }).geometry;
               }
-              _createSchoolZone(geometry);
+              await _createSchoolZone(geometry);
             } catch (error) {
               Logger.error('Failed to create school zone:', error);
               try { WazeToastr.Alerts.error('POI Shortcut', 'Failed to create <b>School Zone</b>: ' + error.message, false, false, 3000); } catch (e) { Logger.warn('WazeToastr.Alerts.error failed:', e); }
@@ -2295,7 +2596,7 @@
           } catch (e) { Logger.warn('WazeToastr.Alerts.info failed:', e); }
           $("wz-icon[name='" + iconName + "']").parent().trigger('click');
         }
-      });
+      })();
     };
   }
 
@@ -2304,9 +2605,9 @@
    * The comment is added to the WME data model but NOT saved — the user reviews
    * and edits it, then saves with WME's normal Save button.
    * @param {Object} geometry A GeoJSON Polygon geometry.
-   * @returns {Object|null} The created MapComment, or null on failure.
+   * @returns {Promise<Object|null>} The created MapComment, or null on failure.
    */
-  function _createMapComment(geometry) {
+  async function _createMapComment(geometry) {
     try {
       const args = {
         subject: 'Area comment',
@@ -2318,13 +2619,13 @@
 
       let comment;
       try {
-        comment = wmeSDK.DataModel.MapComments.addComment(args);
+        comment = await wmeSDK.DataModel.MapComments.addComment(args);
       } catch (lockError) {
         if (!applyLock) throw lockError;
         // lockRank is validated against the user's rank — retry unlocked rather than fail.
         Logger.warn('Lock level ' + (mapCommentLock + 1) + ' could not be applied, creating without lock:', lockError);
         delete args.lockRank;
-        comment = wmeSDK.DataModel.MapComments.addComment(args);
+        comment = await wmeSDK.DataModel.MapComments.addComment(args);
         try {
           WazeToastr.Alerts.warning(scriptName, '<b>Map comment</b> created without the selected lock level (not permitted for your rank).', false, false, 4000);
         } catch (e) { Logger.warn('WazeToastr.Alerts.warning failed:', e); }
@@ -2399,31 +2700,31 @@
    * @param {string|number} commentId The map comment id.
    * @param {number} [retries] Remaining re-selection attempts.
    */
-  function _selectMapComment(commentId, retries) {
+  async function _selectMapComment(commentId, retries) {
     if (commentId === undefined || commentId === null) return;
     if (retries === undefined) retries = 2;
     // setSelection validates ids as strings — the SDK returns numeric map comment ids.
     const selectionId = String(commentId);
     try {
-      wmeSDK.Editing.setSelection({ selection: { objectType: 'mapComment', ids: [selectionId] } });
+      await wmeSDK.Editing.setSelection({ selection: { objectType: 'mapComment', ids: [selectionId] } });
       Logger.info('Map comment selected:', selectionId);
     } catch (error) {
       Logger.warn('Unable to select the new map comment:', error);
       return;
     }
     if (retries > 0) {
-      setTimeout(function () {
+      setTimeout(safeAsync(async function () {
         var selection = null;
         try {
-          selection = wmeSDK.Editing.getSelection();
+          selection = await wmeSDK.Editing.getSelection();
         } catch (e) { /* ignore */ }
         var stillSelected = selection
           && selection.objectType === 'mapComment'
           && selection.ids
           && selection.ids.length === 1
           && String(selection.ids[0]) === selectionId;
-        if (!stillSelected) _selectMapComment(commentId, retries - 1);
-      }, 300);
+        if (!stillSelected) await _selectMapComment(commentId, retries - 1);
+      }), 300);
     }
   }
 
@@ -2491,7 +2792,7 @@
       } catch (e) { Logger.warn('WazeToastr.Alerts.info failed:', e); }
 
       const drawPromise = isLineMode ? wmeSDK.Map.drawLine() : wmeSDK.Map.drawPolygon();
-      drawPromise.then(function (drawn) {
+      drawPromise.then(async function (drawn) {
         try {
           const drawnGeometry = drawn && drawn.geometry ? drawn.geometry : drawn;
           const geometry = isLineMode
@@ -2502,12 +2803,12 @@
           // re-select the comment once WME announces it (the drawing flow clears
           // the selection). Falls back to the addComment() return id on timeout.
           const addedPromise = _waitForMapCommentAdded(2500);
-          const comment = _createMapComment(geometry);
+          const comment = await _createMapComment(geometry);
           addedPromise.then(function (addedId) {
             const commentId = addedId !== null && addedId !== undefined
               ? addedId
               : (comment && comment.id);
-            _selectMapComment(commentId);
+            safeAsync(_selectMapComment)(commentId);
           });
         } catch (error) {
           Logger.error('Failed to create map comment:', error);
@@ -2572,13 +2873,13 @@
    */
   function _reregisterAllShortcuts(wmeSDK) {
     if (_reregisterTimer) clearTimeout(_reregisterTimer);
-    _reregisterTimer = setTimeout(function () {
+    _reregisterTimer = setTimeout(safeAsync(function () {
       _reregisterTimer = null;
-      _doReregisterAllShortcuts(wmeSDK);
-    }, 0);
+      return _doReregisterAllShortcuts(wmeSDK);
+    }), 0);
   }
 
-  function _doReregisterAllShortcuts(wmeSDK) {
+  async function _doReregisterAllShortcuts(wmeSDK) {
     // Read SDK-reported keys for SELF-HEAL decisions only — never as the source
     // of what to register. A saved combo that duplicates an earlier def AND that
     // the SDK reports as keyless is phantom pollution (the old poll wrote WME's
@@ -2586,7 +2887,7 @@
     // shortcut the user never actually assigned.
     const sdkComboById = {};
     try {
-      const sdkShortcuts = wmeSDK.Shortcuts.getAllShortcuts();
+      const sdkShortcuts = await wmeSDK.Shortcuts.getAllShortcuts();
       for (let si = 0; si < sdkShortcuts.length; si++) {
         sdkComboById[sdkShortcuts[si].shortcutId] = _normalizeShortcut(sdkShortcuts[si].shortcutKeys).combo || null;
       }
@@ -2594,8 +2895,12 @@
 
     // Delete all existing registrations
     for (let idx = 0; idx < _shortcutDefs.length; idx++) {
-      if (wmeSDK.Shortcuts.isShortcutRegistered({ shortcutId: _shortcutDefs[idx].id })) {
-        wmeSDK.Shortcuts.deleteShortcut({ shortcutId: _shortcutDefs[idx].id });
+      if (await wmeSDK.Shortcuts.isShortcutRegistered({ shortcutId: _shortcutDefs[idx].id })) {
+        try {
+          await wmeSDK.Shortcuts.deleteShortcut({ shortcutId: _shortcutDefs[idx].id });
+        } catch (e) {
+          Logger.warn('Unable to delete shortcut ' + _shortcutDefs[idx].id + ':', e);
+        }
       }
     }
 
@@ -2641,7 +2946,7 @@
       // Blocked keys are registered keyless (saved value preserved, never nulled)
       const keysToRegister = _conflictBlockedKeys.has(def.settingsKey) ? null : (savedCombo ? savedCombo : null);
       try {
-        wmeSDK.Shortcuts.createShortcut({
+        await wmeSDK.Shortcuts.createShortcut({
           shortcutId: def.id,
           description: def.description,
           callback: def.callback,
@@ -2659,7 +2964,7 @@
             }
           }
           try {
-            wmeSDK.Shortcuts.createShortcut({
+            await wmeSDK.Shortcuts.createShortcut({
               shortcutId: def.id,
               description: def.description,
               callback: def.callback,
@@ -2730,7 +3035,8 @@
     { id: 'WMEPOI_mapcomment-area', description: 'Create Map Comment Area', settingsKey: 'MapCommentAreaShortcut', callback: _buildMapCommentCallback('polygon') },
     { id: 'WMEPOI_mapcomment-area-line', description: 'Create Map Comment Area using Drawline', settingsKey: 'MapCommentAreaLineShortcut', callback: _buildMapCommentCallback('line') },
     // Utility shortcuts
-    { id: 'WMEPOI_convert-other-to-residential', description: 'Convert OTHER to Residential (Copy Name to House Number)', settingsKey: 'ConvertOtherShortcut', callback: function () { convertOtherToResidential(wmeSDK); } },
+    { id: 'WMEPOI_convert-other-to-residential', description: 'Convert OTHER to Residential (Copy Name to House Number)', settingsKey: 'ConvertOtherShortcut', callback: safeAsync(function () { return convertOtherToResidential(wmeSDK); }) },
+    { id: 'WMEPOI_toggle-gle', description: 'Toggle Google Link Enhancer', settingsKey: 'ToggleGLEShortcut', callback: toggleGleFromShortcut },
   ];
 
   function setupShortcuts(wmeSDK) {
@@ -2764,14 +3070,14 @@
 
     // Persistence: auto-save on interval + beforeunload
     if (!_shortcutPersistTimer) {
-      _shortcutPersistTimer = setInterval(checkShortcutsChanged, 5000);
+      _shortcutPersistTimer = setInterval(safeAsync(checkShortcutsChanged), 5000);
     }
     
   window.addEventListener('beforeunload', function () {
     disconnectAliasObserver();
     $(document).off('focusout.wme-poi-shortcuts');
     $(document).off('click.wme-poi-shortcuts-alias');
-    checkShortcutsChanged();
+    safeAsync(checkShortcutsChanged)();
   });
   }
 
@@ -2781,16 +3087,16 @@
    *
    * @param {Object} wmeSDK - The WME SDK instance
    */
-  function convertOtherToResidential(wmeSDK) {
+  async function convertOtherToResidential(wmeSDK) {
     try {
-      const venue = getSelectedVenue(wmeSDK);
+      const venue = await getSelectedVenue(wmeSDK);
       if (!venue) return;
 
       if (!isValidOtherVenue(venue)) return;
 
       if (!hasValidPrimaryName(venue)) return;
 
-      checkAndUpdateVenueAddress(wmeSDK, venue);
+      await checkAndUpdateVenueAddress(wmeSDK, venue);
     } catch (error) {
       Logger.error('Error in convertOtherToResidential:', error);
       try {
@@ -2805,10 +3111,10 @@
    * Gets the currently selected venue from WME
    *
    * @param {Object} wmeSDK - The WME SDK instance
-   * @returns {Object|null} - The selected venue or null if invalid selection
+   * @returns {Promise<Object|null>} - The selected venue or null if invalid selection
    */
-  function getSelectedVenue(wmeSDK) {
-    const selection = wmeSDK.Editing.getSelection();
+  async function getSelectedVenue(wmeSDK) {
+    const selection = await wmeSDK.Editing.getSelection();
 
     if (!selection || selection.objectType !== 'venue' || !selection.ids || selection.ids.length !== 1) {
       try {
@@ -2820,7 +3126,7 @@
     }
 
     const venueId = selection.ids[0];
-    const venue = wmeSDK.DataModel.Venues.getById({ venueId });
+    const venue = await wmeSDK.DataModel.Venues.getById({ venueId });
 
     if (!venue) {
       try {
@@ -2884,31 +3190,28 @@
    * @param {Object} wmeSDK - The WME SDK instance
    * @param {Object} venue - The venue object
    */
-  function checkAndUpdateVenueAddress(wmeSDK, venue) {
-    checkExistingHouseNumber(wmeSDK, venue)
-      .then((hasHouseNumber) => {
-        if (hasHouseNumber) {
-          try {
-            WazeToastr.Alerts.warning('POI Shortcut', 'Venue already has a house number in its address.', false, false, 3000);
-          } catch (e) {
-            Logger.warn('WazeToastr.Alerts.warning failed:', e);
-          }
-          return;
-        }
-
-        return updateVenueAddressHouseNumber(wmeSDK, venue);
-      })
-      .then(() => {
-        triggerResidentialConversion(venue.name);
-      })
-      .catch((error) => {
-        Logger.error('Error updating venue address:', error);
+  async function checkAndUpdateVenueAddress(wmeSDK, venue) {
+    try {
+      const hasHouseNumber = await checkExistingHouseNumber(wmeSDK, venue);
+      if (hasHouseNumber) {
         try {
-          WazeToastr.Alerts.error('POI Shortcut', 'Failed to update venue address.', false, false, 3000);
+          WazeToastr.Alerts.warning('POI Shortcut', 'Venue already has a house number in its address.', false, false, 3000);
         } catch (e) {
-          Logger.warn('WazeToastr.Alerts.error failed:', e);
+          Logger.warn('WazeToastr.Alerts.warning failed:', e);
         }
-      });
+        return;
+      }
+
+      await updateVenueAddressHouseNumber(wmeSDK, venue);
+      triggerResidentialConversion(venue.name);
+    } catch (error) {
+      Logger.error('Error updating venue address:', error);
+      try {
+        WazeToastr.Alerts.error('POI Shortcut', 'Failed to update venue address.', false, false, 3000);
+      } catch (e) {
+        Logger.warn('WazeToastr.Alerts.error failed:', e);
+      }
+    }
   }
 
   /**
@@ -2918,16 +3221,10 @@
    * @param {Object} venue - The venue object
    * @returns {Promise<boolean>} - Promise resolving to true if house number exists
    */
-  function checkExistingHouseNumber(wmeSDK, venue) {
-    return new Promise((resolve, reject) => {
-      try {
-        const address = wmeSDK.DataModel.Venues.getAddress({ venueId: venue.id });
-        const hasExistingHouseNumber = address && address.houseNumber && address.houseNumber.trim();
-        resolve(!!hasExistingHouseNumber);
-      } catch (error) {
-        reject(error);
-      }
-    });
+  async function checkExistingHouseNumber(wmeSDK, venue) {
+    const address = await wmeSDK.DataModel.Venues.getAddress({ venueId: venue.id });
+    const hasExistingHouseNumber = address && address.houseNumber && address.houseNumber.trim();
+    return !!hasExistingHouseNumber;
   }
 
   /**
@@ -2937,17 +3234,10 @@
    * @param {Object} venue - The venue object
    * @returns {Promise<void>} - Promise that resolves when update is complete
    */
-  function updateVenueAddressHouseNumber(wmeSDK, venue) {
-    return new Promise((resolve, reject) => {
-      try {
-        wmeSDK.DataModel.Venues.updateAddress({
-          venueId: venue.id,
-          houseNumber: venue.name,
-        });
-        resolve();
-      } catch (error) {
-        reject(error);
-      }
+  async function updateVenueAddressHouseNumber(wmeSDK, venue) {
+    await wmeSDK.DataModel.Venues.updateAddress({
+      venueId: venue.id,
+      houseNumber: venue.name,
     });
   }
 
@@ -3004,19 +3294,19 @@
    *
    * @param {Object} wmeSDK - The WME SDK instance
    */
-  function handleEditAddressForRPP(wmeSDK) {
+  async function handleEditAddressForRPP(wmeSDK) {
     if (!openEditAddressOnRPP) {
       Logger.info('Open edit address for RPP is disabled');
       return;
     }
     try {
-      const selection = wmeSDK.Editing.getSelection();
+      const selection = await wmeSDK.Editing.getSelection();
       if (!selection || selection.objectType !== 'venue' || !selection.ids || selection.ids.length !== 1) {
         Logger.info('No venue selected or invalid selection');
         return;
       }
       const venueId = selection.ids[0];
-      const venue = wmeSDK.DataModel.Venues.getById({ venueId });
+      const venue = await wmeSDK.DataModel.Venues.getById({ venueId });
       if (!venue) {
         Logger.warn('Venue not found');
         return;
@@ -3088,30 +3378,30 @@
       // Geometry: area = drawPolygon, point = drawPoint
       let drawPromise = geomType === 'point' ? wmeSDK.Map.drawPoint() : wmeSDK.Map.drawPolygon();
       drawPromise
-        .then((geometry) => {
-          let newVenue = wmeSDK.DataModel.Venues.addVenue({
+        .then(async (geometry) => {
+          let newVenue = await wmeSDK.DataModel.Venues.addVenue({
             category: cat,
             geometry: geometry,
           });
 
           // Add a small delay to ensure the venue is fully created before selecting it
-          setTimeout(() => {
-            wmeSDK.Editing.setSelection({
+          setTimeout(safeAsync(function () {
+            return wmeSDK.Editing.setSelection({
               selection: {
                 ids: [newVenue.toString()],
                 objectType: 'venue',
               },
             });
-          }, 100);
+          }), 100);
 
           // Only set lock if lock > 0 (lockRank 1-4)
           if (!isNaN(lock) && lock > 0) {
-            setTimeout(() => {
-              wmeSDK.DataModel.Venues.updateVenue({
+            setTimeout(safeAsync(function () {
+              return wmeSDK.DataModel.Venues.updateVenue({
                 venueId: newVenue.toString(),
                 lockRank: lock,
               });
-            }, 200);
+            }), 200);
           }
         })
         .catch((err) => {
@@ -3126,85 +3416,56 @@
     }
   }
 
-  // Helper function to ensure hazard layer group and specific hazard layer are enabled
-  function ensureHazardLayersEnabled(hazardLayerId, callback) {
+  // Enable the permanent-hazards layer group through the SDK, then that hazard's own
+  // layer checkbox. WmeLayerName only exposes the GROUP ('permanentHazards'), not the
+  // hazard subtypes, so the individual layer still has to be toggled in the DOM.
+  // As of SDK v2.377 setWMELayerVisibility also turns on the parent group, and
+  // getWMELayerVisibility reports real on-map visibility, so the old
+  // "click the group toggle, wait 400 ms" dance is gone.
+  async function ensureHazardLayersEnabled(hazardLayerId) {
     try {
-      // Wait a bit to ensure the layer UI is ready
-      setTimeout(() => {
-        // First, ensure the permanent hazards group is enabled
-        const hazardGroupToggle = document.getElementById('layer-switcher-group_permanent_hazards');
-        if (hazardGroupToggle) {
-          // For wz-toggle-switch: checked="" means enabled, checked="false" means disabled
-          const checkedAttr = hazardGroupToggle.getAttribute('checked');
-          const isGroupEnabled = checkedAttr === '' || checkedAttr === 'true';
-
-          if (!isGroupEnabled) {
-            hazardGroupToggle.click();
-            // Wait for the group to be enabled before enabling individual layers
-            setTimeout(() => {
-              enableSpecificHazardLayer(hazardLayerId, callback);
-            }, 400);
-            return;
-          }
-        } else {
-          Logger.warn('Hazard group toggle not found');
-        }
-
-        // If group is already enabled, directly enable the specific layer
-        enableSpecificHazardLayer(hazardLayerId, callback);
-      }, UI_ELEMENT_WAIT_DELAY);
-    } catch (error) {
-      Logger.error('Error enabling hazard layers:', error);
-      // Execute callback even if there's an error to prevent hanging
-      if (callback && typeof callback === 'function') {
-        setTimeout(callback, RETRY_INJECTION_DELAY);
+      let groupVisible = false;
+      try {
+        groupVisible = await wmeSDK.LayerSwitcher.getWMELayerVisibility({ layerName: 'permanentHazards' });
+      } catch (e) {
+        Logger.warn('Could not read the permanent hazards layer visibility:', e);
       }
+      if (!groupVisible) {
+        await wmeSDK.LayerSwitcher.setWMELayerVisibility({ layerName: 'permanentHazards', isVisible: true });
+      }
+    } catch (error) {
+      Logger.error('Error enabling the hazard layer group:', error);
     }
+    return await enableSpecificHazardLayer(hazardLayerId);
   }
 
   // Helper function to enable a specific hazard layer
-  function enableSpecificHazardLayer(hazardLayerId, callback) {
+  async function enableSpecificHazardLayer(hazardLayerId) {
+    if (!hazardLayerId) return true;
     try {
-      if (hazardLayerId) {
-        const hazardLayerCheckbox = document.getElementById(hazardLayerId);
-        if (hazardLayerCheckbox) {
-          // For wz-checkbox: checked="" means enabled, checked="false" means disabled
-          const checkedAttr = hazardLayerCheckbox.getAttribute('checked');
-          const isLayerEnabled = checkedAttr === '' || checkedAttr === 'true';
-
-          if (!isLayerEnabled) {
-            hazardLayerCheckbox.click();
-            // Wait for layer to be enabled before executing callback
-            setTimeout(() => {
-              if (callback && typeof callback === 'function') {
-                callback();
-              }
-            }, 300);
-          } else {
-            // Layer is already enabled, execute callback immediately
-            if (callback && typeof callback === 'function') {
-              callback();
-            }
-          }
-        } else {
-          Logger.warn(`Hazard layer element not found: ${hazardLayerId}`);
-          // Execute callback even if element not found to prevent hanging
-          if (callback && typeof callback === 'function') {
-            setTimeout(callback, 100);
-          }
-        }
-      } else {
-        // No specific layer ID provided, execute callback
-        if (callback && typeof callback === 'function') {
-          callback();
+      const hazardLayerCheckbox = document.getElementById(hazardLayerId);
+      if (!hazardLayerCheckbox) {
+        Logger.warn(`Hazard layer element not found: ${hazardLayerId}`);
+        return false;
+      }
+      // For wz-checkbox: checked="" means enabled, checked="false" means disabled
+      const isChecked = (el) => {
+        const checkedAttr = el.getAttribute('checked');
+        return checkedAttr === '' || checkedAttr === 'true';
+      };
+      if (!isChecked(hazardLayerCheckbox)) {
+        hazardLayerCheckbox.click();
+        // Poll instead of a fixed delay, so the hazard button is pressed as soon as the
+        // layer is really on (and never before).
+        const deadline = Date.now() + 1000;
+        while (Date.now() < deadline && !isChecked(hazardLayerCheckbox)) {
+          await new Promise((resolve) => setTimeout(resolve, 50));
         }
       }
+      return isChecked(hazardLayerCheckbox);
     } catch (error) {
       Logger.error('Error enabling specific hazard layer:', error);
-      // Execute callback even if there's an error to prevent hanging
-      if (callback && typeof callback === 'function') {
-        setTimeout(callback, RETRY_INJECTION_DELAY);
-      }
+      return false;
     }
   }
 
@@ -3303,6 +3564,10 @@
     SharpCurvesShortcut: null, ComplexJunctionsShortcut: null, MultipleLanesMergingShortcut: null,
     RaisedCrosswalkShortcut: null, PedestrianCrossingShortcut: null, NarrowBridgeShortcut: null,
     LaneEndingShortcut: null, ShoulderEndingShortcut: null, ConvertOtherShortcut: null,
+    // These two were defined in _shortcutDefs but missing here, and saveShortcutSettings()
+    // only persists keys listed in this object — so their assigned keys were dropped on
+    // every reload. Same for the GLE toggle added below.
+    MapCommentAreaShortcut: null, MapCommentAreaLineShortcut: null, ToggleGLEShortcut: null,
   };
 
   function loadShortcutSettings(firstCall) {
@@ -3447,11 +3712,11 @@
   // clear it and remember it in _conflictStaleKeys so the poll ignores the
   // stale value on later runs instead of writing it back.
 
-  function checkShortcutsChanged() {
+  async function checkShortcutsChanged() {
     if (!wmeSDK || !wmeSDK.Shortcuts || !_shortcutDefs) return;
     var shortcuts;
     try {
-      shortcuts = wmeSDK.Shortcuts.getAllShortcuts();
+      shortcuts = await wmeSDK.Shortcuts.getAllShortcuts();
     } catch (e) {
       return;
     }
@@ -3615,10 +3880,14 @@
   function setChargingStationCostType(costType) {
     return new Promise((resolve) => {
       try {
-        // Find the cost wz-select element
-        const costSelect = document.querySelector('wz-select[label="Cost"]');
+        // Find the cost wz-select element. The label differs per WME build (beta:
+        // "Cost" plus a data-testid, production: "Price "), so prefer the stable
+        // testid and accept both label spellings.
+        const costSelect = document.querySelector('wz-select[data-testid="charging-station-cost-type"]')
+          || document.querySelector('wz-select[label="Cost"]')
+          || document.querySelector('wz-select[label^="Price"]');
         if (!costSelect) {
-          Logger.warn('[Cost Type] wz-select with label "Cost" not found');
+          Logger.warn('[Cost Type] Charging-station cost wz-select not found');
           resolve(false);
           return;
         }
@@ -4081,16 +4350,16 @@
     });
   }
 
-  function swapPrimaryAndAliasNames(wmeSDK, aliasIndex = 0) {
+  async function swapPrimaryAndAliasNames(wmeSDK, aliasIndex = 0) {
     // Only run if a venue is selected
-    const selection = wmeSDK.Editing.getSelection();
+    const selection = await wmeSDK.Editing.getSelection();
     if (!selection || selection.objectType !== 'venue' || !selection.ids || selection.ids.length !== 1) {
       Logger.warn('No venue selected for name swapping');
       return;
     }
 
     const venueId = selection.ids[0];
-    const venue = wmeSDK.DataModel.Venues.getById({ venueId });
+    const venue = await wmeSDK.DataModel.Venues.getById({ venueId });
 
     if (!venue) {
       Logger.warn('Venue not found');
@@ -4126,7 +4395,7 @@
 
     try {
       // Update venue with swapped names
-      wmeSDK.DataModel.Venues.updateVenue({
+      await wmeSDK.DataModel.Venues.updateVenue({
         venueId: venueId,
         name: targetAlias,
         aliases: newAliases,
@@ -4141,14 +4410,14 @@
 
       // Re-inject swap buttons so icon appears immediately
       setTimeout(function () {
-        injectSwapNamesButton(wmeSDK);
+        safeAsync(injectSwapNamesButton)(wmeSDK);
       }, 150);
     } catch (error) {
       Logger.error('Error swapping venue names:', error);
     }
   }
 
-  function injectSwapNamesButton(wmeSDK) {
+  async function injectSwapNamesButton(wmeSDK) {
     // Always disconnect previous observers/listeners before setting up new ones
     disconnectAliasObserver();
 
@@ -4179,13 +4448,13 @@
     disconnectAliasObserver();
 
     // Only run if a venue is selected
-    const selection = wmeSDK.Editing.getSelection();
+    const selection = await wmeSDK.Editing.getSelection();
     if (!selection || selection.objectType !== 'venue' || !selection.ids || selection.ids.length !== 1) {
       return;
     }
 
     const venueId = selection.ids[0];
-    const venue = wmeSDK.DataModel.Venues.getById({ venueId });
+    const venue = await wmeSDK.DataModel.Venues.getById({ venueId });
 
     if (!venue) return;
 
@@ -4384,7 +4653,7 @@
    * @param {Object} venue - The venue object
    * @param {number} lockRank - The lock rank to apply
    */
-  function handleNOCButtonClick(wmeSDK, venueId, venue, lockRank) {
+  async function handleNOCButtonClick(wmeSDK, venueId, venue, lockRank) {
     // Read from UI first to catch unsaved typed text, fall back to SDK data
     const currentName = getCurrentVenueName(venue);
     const currentAliases = Array.isArray(venue.aliases) ? venue.aliases.slice() : [];
@@ -4415,14 +4684,14 @@
       });
 
       try {
-        wmeSDK.DataModel.Venues.updateVenue(updateObj);
+        await wmeSDK.DataModel.Venues.updateVenue(updateObj);
         Logger.info('NOC: Added NOC as primary name to empty gas station');
 
         // Apply lock rank with delay and combined alert
         if (lockRank !== undefined && lockRank !== null && lockRank !== venue.lockRank) {
-          setTimeout(() => {
+          setTimeout(safeAsync(async () => {
             try {
-              wmeSDK.DataModel.Venues.updateVenue({ venueId: venueId, lockRank: lockRank });
+              await wmeSDK.DataModel.Venues.updateVenue({ venueId: venueId, lockRank: lockRank });
               Logger.info('[NOC Debug] lockRank updated successfully:', lockRank);
               try {
                 WazeToastr.Alerts.info('NOC Update', `<b>Case 1:</b> Empty gas station updated<br>Primary: <b>NOC</b><br>Brand: <b>Nepal Oil Corporation</b><br>Lock Rank: <b>${venue.lockRank + 1}</b> → <b>${lockRank + 1}</b>`, false, false, 3000);
@@ -4437,7 +4706,7 @@
                 Logger.warn('WazeToastr.Alerts.warning failed:', e);
               }
             }
-          }, RETRY_INJECTION_DELAY * 3);
+          }), RETRY_INJECTION_DELAY * 3);
         } else {
           const lockMessage = lockRank !== undefined && lockRank !== null ? `<br>Lock Rank: <b>${lockRank + 1}</b> (unchanged)` : '';
           try {
@@ -4484,14 +4753,14 @@
       });
 
       try {
-        wmeSDK.DataModel.Venues.updateVenue(updateObj);
+        await wmeSDK.DataModel.Venues.updateVenue(updateObj);
         Logger.info(`NOC: Swapped NOC with ${newPrimaryName}, NOC is now alias`);
 
         // Apply lock rank with delay and combined alert
         if (lockRank !== undefined && lockRank !== null && lockRank !== venue.lockRank) {
-          setTimeout(() => {
+          setTimeout(safeAsync(async () => {
             try {
-              wmeSDK.DataModel.Venues.updateVenue({ venueId: venueId, lockRank: lockRank });
+              await wmeSDK.DataModel.Venues.updateVenue({ venueId: venueId, lockRank: lockRank });
               Logger.info('[NOC Debug] lockRank updated successfully:', lockRank);
               try {
                 WazeToastr.Alerts.info('NOC Update', `<b>Case 2:</b> Smart swap completed<br>Primary: <b>${newPrimaryName}</b><br>NOC moved to aliases<br>Lock Rank: <b>${venue.lockRank + 1}</b> → <b>${lockRank + 1}</b>`, false, false, 3000);
@@ -4506,7 +4775,7 @@
                 Logger.warn('WazeToastr.Alerts.warning failed:', e);
               }
             }
-          }, RETRY_INJECTION_DELAY * 3);
+          }), RETRY_INJECTION_DELAY * 3);
         } else {
           const lockMessage = lockRank !== undefined && lockRank !== null ? `<br>Lock Rank: <b>${lockRank + 1}</b> (unchanged)` : '';
           try {
@@ -4538,14 +4807,14 @@
       });
 
       try {
-        wmeSDK.DataModel.Venues.updateVenue(updateObj);
+        await wmeSDK.DataModel.Venues.updateVenue(updateObj);
         Logger.info(`NOC: Added NOC as alias to gas station with primary name: ${currentName}`);
 
         // Apply lock rank with delay and combined alert
         if (lockRank !== undefined && lockRank !== null && lockRank !== venue.lockRank) {
-          setTimeout(() => {
+          setTimeout(safeAsync(async () => {
             try {
-              wmeSDK.DataModel.Venues.updateVenue({ venueId: venueId, lockRank: lockRank });
+              await wmeSDK.DataModel.Venues.updateVenue({ venueId: venueId, lockRank: lockRank });
               Logger.info('[NOC Debug] lockRank updated successfully:', lockRank);
               try {
                 WazeToastr.Alerts.info('NOC Update', `<b>Case 3:</b> NOC added as alias<br>Primary: <b>${currentName}</b><br>NOC added to aliases<br>Lock Rank: <b>${venue.lockRank + 1}</b> → <b>${lockRank + 1}</b>`, false, false, 3000);
@@ -4560,7 +4829,7 @@
                 Logger.warn('WazeToastr.Alerts.warning failed:', e);
               }
             }
-          }, RETRY_INJECTION_DELAY * 3);
+          }), RETRY_INJECTION_DELAY * 3);
         } else {
           const lockMessage = lockRank !== undefined && lockRank !== null ? `<br>Lock Rank: <b>${lockRank + 1}</b> (unchanged)` : '';
           try {
@@ -4587,9 +4856,9 @@
 
       // Still apply lock rank if it's different from current
       if (lockRank !== undefined && lockRank !== null && lockRank !== venue.lockRank) {
-        setTimeout(() => {
+        setTimeout(safeAsync(async () => {
           try {
-            wmeSDK.DataModel.Venues.updateVenue({ venueId: venueId, lockRank: lockRank });
+            await wmeSDK.DataModel.Venues.updateVenue({ venueId: venueId, lockRank: lockRank });
             Logger.info(`[NOC Debug] lockRank updated successfully: ${lockRank} (was ${venue.lockRank})`);
             try {
               WazeToastr.Alerts.info('NOC Update', `<b>Edge Case:</b> NOC already in aliases<br>Lock rank updated: <b>${venue.lockRank + 1}</b> → <b>${lockRank + 1}</b>`, false, false, 3000);
@@ -4604,7 +4873,7 @@
               Logger.warn('WazeToastr.Alerts.warning failed:', e);
             }
           }
-        }, RETRY_INJECTION_DELAY * 3);
+        }), RETRY_INJECTION_DELAY * 3);
       } else {
         Logger.info('NOC: No changes needed - NOC exists and lock rank unchanged');
         try {
@@ -4622,9 +4891,9 @@
 
       // Still apply lock rank if it's different from current
       if (lockRank !== undefined && lockRank !== null && lockRank !== venue.lockRank) {
-        setTimeout(() => {
+        setTimeout(safeAsync(async () => {
           try {
-            wmeSDK.DataModel.Venues.updateVenue({ venueId: venueId, lockRank: lockRank });
+            await wmeSDK.DataModel.Venues.updateVenue({ venueId: venueId, lockRank: lockRank });
             Logger.info(`[NOC Debug] lockRank updated successfully: ${lockRank} (was ${venue.lockRank})`);
             try {
               WazeToastr.Alerts.info('NOC Update', `<b>Edge Case:</b> NOC already primary<br>Lock rank updated: <b>${venue.lockRank + 1}</b> → <b>${lockRank + 1}</b>`, false, false, 3000);
@@ -4639,7 +4908,7 @@
               Logger.warn('WazeToastr.Alerts.warning failed:', e);
             }
           }
-        }, RETRY_INJECTION_DELAY * 3);
+        }), RETRY_INJECTION_DELAY * 3);
       } else {
         Logger.info('NOC: No changes needed - NOC is primary and lock rank unchanged');
         try {
@@ -4665,7 +4934,7 @@
    * @param {number} lockRank - The lock rank to apply
    * @param {Array} countryBrands - Array of brand objects for the country
    */
-  function handleChargingStationButtonClick(wmeSDK, venueId, venue, primaryName, brand, website, lockRank, countryBrands) {
+  async function handleChargingStationButtonClick(wmeSDK, venueId, venue, primaryName, brand, website, lockRank, countryBrands) {
     try {
       // Find the selected brand object to get its predefined aliases
       const selectedBrandObj = countryBrands ? countryBrands.find((brandObj) => brandObj.primaryName === primaryName) : null;
@@ -4716,7 +4985,7 @@
       Logger.info('[Charging Station] Updating with:', updateObj);
 
       // Apply venue updates using SDK updateVenue method
-      wmeSDK.DataModel.Venues.updateVenue(updateObj);
+      await wmeSDK.DataModel.Venues.updateVenue(updateObj);
       Logger.info(`[Charging Station] Updated to ${primaryName}`);
 
       // Select the charging station network from WME dropdown if networkName is available
@@ -4763,9 +5032,9 @@
 
       // Apply lock rank with delay to prevent conflicts
       if (lockRank !== undefined && lockRank !== null && lockRank !== venue.lockRank) {
-        setTimeout(() => {
+        setTimeout(safeAsync(async () => {
           try {
-            wmeSDK.DataModel.Venues.updateVenue({ venueId: venueId, lockRank: lockRank });
+            await wmeSDK.DataModel.Venues.updateVenue({ venueId: venueId, lockRank: lockRank });
             Logger.info(`[Charging Station] Lock rank updated to ${lockRank}`);
             // Build additional info message for opening hours and payment methods
             let additionalInfo = '';
@@ -4796,7 +5065,7 @@
               Logger.warn('WazeToastr.Alerts.warning failed:', e);
             }
           }
-        }, RETRY_INJECTION_DELAY * 3);
+        }), RETRY_INJECTION_DELAY * 3);
       } else {
         const lockMessage = lockRank !== undefined && lockRank !== null ? `<br><b>Lock Rank:</b> ${lockRank + 1} (unchanged)` : '';
 
@@ -4839,7 +5108,7 @@
    * @param {number} lockRank - The lock rank to apply
    * @param {Array} countryBrands - Array of brand objects for the country
    */
-  function handleGasStationButtonClick(wmeSDK, venueId, venue, primaryName, brand, website, lockRank, countryBrands) {
+  async function handleGasStationButtonClick(wmeSDK, venueId, venue, primaryName, brand, website, lockRank, countryBrands) {
     try {
       // Find the selected brand object to get its predefined aliases
       const selectedBrandObj = countryBrands ? countryBrands.find((brandObj) => brandObj.primaryName === primaryName) : null;
@@ -4884,14 +5153,14 @@
       Logger.info('[Gas Station] Updating with:', updateObj);
 
       // Apply venue updates using SDK updateVenue method
-      wmeSDK.DataModel.Venues.updateVenue(updateObj);
+      await wmeSDK.DataModel.Venues.updateVenue(updateObj);
       Logger.info(`[Gas Station] Updated to ${primaryName}`);
 
       // Apply lock rank with delay to prevent conflicts
       if (lockRank !== undefined && lockRank !== null && lockRank !== venue.lockRank) {
-        setTimeout(() => {
+        setTimeout(safeAsync(async () => {
           try {
-            wmeSDK.DataModel.Venues.updateVenue({ venueId: venueId, lockRank: lockRank });
+            await wmeSDK.DataModel.Venues.updateVenue({ venueId: venueId, lockRank: lockRank });
             Logger.info(`[Gas Station] Lock rank updated to ${lockRank}`);
             WazeToastr.Alerts.success(
               'Gas Station Updated',
@@ -4904,7 +5173,7 @@
             Logger.warn('[Gas Station] Lock rank update failed:', err);
             WazeToastr.Alerts.warning('Gas Station Updated', `<b>Brand:</b> ${primaryName}<br><b>Company:</b> ${brand}<br><b>Aliases:</b> ${aliases.length > 0 ? aliases.join(', ') : 'None'}<br>⚠️ Lock rank update failed`, false, false, 3000);
           }
-        }, RETRY_INJECTION_DELAY * 3);
+        }), RETRY_INJECTION_DELAY * 3);
       } else {
         const lockMessage = lockRank !== undefined && lockRank !== null ? `<br><b>Lock Rank:</b> ${lockRank + 1} (unchanged)` : '';
         WazeToastr.Alerts.success('Gas Station Updated', `<b>Brand:</b> ${primaryName}<br><b>Company:</b> ${brand}<br><b>Aliases:</b> ${aliases.length > 0 ? aliases.join(', ') : 'None'}${lockMessage}`, false, false, 3000);
@@ -4915,13 +5184,39 @@
     }
   }
 
-  function injectServicesPanel(wmeSDK) {
+  /**
+   * Locate the venue "Categories" form-group across WME builds.
+   * Production keeps `.categories-control`, but beta replaces that class with a
+   * CSS-module hash (`categoriesControl--N8mjK`) and instead tags the inner
+   * `wz-multi-select` with data-testid="venue-category-multiselect", so resolve by
+   * structure as a last resort instead of relying on hashed class names.
+   * @returns {Element|null} The categories `form-group`, or null if not mounted.
+   */
+  function _findCategoriesAnchor() {
+    const panel = document.getElementById('venue-edit-general') || document;
+    const direct = panel.querySelector('.categories-control')
+      || panel.querySelector('[data-testid="venue-category-multiselect"]');
+    if (direct) {
+      return direct.classList.contains('form-group') ? direct : (direct.closest('.form-group') || direct);
+    }
+    // Structural fallback: the form-group that owns a wz-multi-select (categories).
+    // Payment methods live in a `.wz-multiselect` div wrapper, so they never match.
+    const multiSelects = panel.querySelectorAll('wz-multi-select');
+    for (let i = 0; i < multiSelects.length; i++) {
+      if (multiSelects[i].closest('.wz-multiselect')) continue;
+      const group = multiSelects[i].closest('.form-group');
+      if (group) return group;
+    }
+    return null;
+  }
+
+  async function injectServicesPanel(wmeSDK) {
     // Only run if a single venue is selected
-    const selection = wmeSDK.Editing.getSelection();
+    const selection = await wmeSDK.Editing.getSelection();
     if (!selection || selection.objectType !== 'venue' || !selection.ids || selection.ids.length !== 1) return;
 
     const venueId = selection.ids[0];
-    const venue = wmeSDK.DataModel.Venues.getById({ venueId });
+    const venue = await wmeSDK.DataModel.Venues.getById({ venueId });
     if (!venue) return;
 
     // Don't re-inject if already present
@@ -4931,11 +5226,12 @@
     // Current services array from the venue (may be undefined)
     const currentServices = Array.isArray(venue.services) ? venue.services : [];
 
-    // Find a good anchor in the WME edit panel (service checkboxes section or fallback to categories-control)
-    let $anchor = $('.more-info-section.services-section');
-    if ($anchor.length === 0) $anchor = $('.service-types-control');
-    if ($anchor.length === 0) $anchor = $('.categories-control');
-    if ($anchor.length === 0) return; // nowhere to inject
+    // Anchor: the service-checkboxes section when present, otherwise the categories
+    // form-group (resolved across WME builds — beta hashes the old class away).
+    const anchorEl = document.querySelector('.more-info-section.services-section')
+      || document.querySelector('.service-types-control')
+      || _findCategoriesAnchor();
+    if (!anchorEl) return; // nowhere to inject
 
     // Build the icons HTML
     let iconsHtml = '';
@@ -4952,12 +5248,12 @@
         <div class="poi-services-icons">${iconsHtml}</div>
       </div>`;
 
-    $anchor.before(panelHtml);
+    $(anchorEl).before(panelHtml);
 
     // Click handler: toggle service
-    $('#poi-services-panel').on('click', '.poi-service-btn', function () {
+    $('#poi-services-panel').on('click', '.poi-service-btn', safeAsync(async function () {
       const serviceId = $(this).attr('data-service-id');
-      const currentVenue = wmeSDK.DataModel.Venues.getById({ venueId });
+      const currentVenue = await wmeSDK.DataModel.Venues.getById({ venueId });
       if (!currentVenue) return;
 
       const services = Array.isArray(currentVenue.services) ? currentVenue.services.slice() : [];
@@ -4968,7 +5264,7 @@
         services.splice(idx, 1);
       }
       try {
-        wmeSDK.DataModel.Venues.updateVenue({ venueId, services });
+        await wmeSDK.DataModel.Venues.updateVenue({ venueId, services });
         // Update button UI to reflect new state
         const isNowActive = services.includes(serviceId);
         const display = SERVICE_DISPLAY[serviceId];
@@ -4984,7 +5280,7 @@
       } catch (error) {
         Logger.error('[Services Panel] Error updating services:', error);
       }
-    });
+    }));
   }
 
   // ========== POI TRANSLATION ==========
@@ -5291,7 +5587,7 @@ Text: "${text}"`;
    */
   let poiTranslateObserver = null;
 
-  function injectPOITranslateButton(wmeSDK) {
+  async function injectPOITranslateButton(wmeSDK) {
     // Clean up previous observer
     if (poiTranslateObserver) {
       poiTranslateObserver.disconnect();
@@ -5300,11 +5596,11 @@ Text: "${text}"`;
     $('#poi-translate-container').remove();
 
     // Only run if a venue is selected
-    const selection = wmeSDK.Editing.getSelection();
+    const selection = await wmeSDK.Editing.getSelection();
     if (!selection || selection.objectType !== 'venue' || !selection.ids || selection.ids.length !== 1) return;
 
     const venueId = selection.ids[0];
-    const venue = wmeSDK.DataModel.Venues.getById({ venueId });
+    const venue = await wmeSDK.DataModel.Venues.getById({ venueId });
     if (!venue) return;
 
     // Load translation settings from localStorage
@@ -5461,7 +5757,7 @@ Text: "${text}"`;
 
       // Add translated name as an alias using WME SDK
       try {
-        const currentVenue = wmeSDK.DataModel.Venues.getById({ venueId });
+        const currentVenue = await wmeSDK.DataModel.Venues.getById({ venueId });
         if (!currentVenue) {
           WazeToastr.Alerts.error('POI Translate', 'Venue not found.', false, false, 2000);
           return;
@@ -5496,14 +5792,14 @@ Text: "${text}"`;
     });
   }
 
-  function injectButtonStation(wmeSDK) {
+  async function injectButtonStation(wmeSDK) {
     // Only run if a venue is selected
-    const selection = wmeSDK.Editing.getSelection();
+    const selection = await wmeSDK.Editing.getSelection();
     if (!selection || selection.objectType !== 'venue' || !selection.ids || selection.ids.length !== 1) return;
 
     const venueId = selection.ids[0];
-    const venue = wmeSDK.DataModel.Venues.getById({ venueId });
-    const topCountry = wmeSDK.DataModel.Countries.getTopCountry();
+    const venue = await wmeSDK.DataModel.Venues.getById({ venueId });
+    const topCountry = await wmeSDK.DataModel.Countries.getTopCountry();
     const gasStationKey = getGasStationCategoryKey();
     const chargingStationKey = getChargingStationCategoryKey();
 
@@ -5524,8 +5820,8 @@ Text: "${text}"`;
         return;
       }
 
-      const $catControl = $('.categories-control');
-      if ($catControl.length === 0) {
+      const catAnchor = _findCategoriesAnchor();
+      if (!catAnchor) {
         setTimeout(() => tryInjectBrandButtons(attemptCount + 1), BRAND_BUTTON_RETRY_DELAY);
         return;
       }
@@ -5565,7 +5861,7 @@ Text: "${text}"`;
       buttonsHtml += `<button class='waze-btn waze-btn-small waze-btn-white e85 ${buttonClass}' style='border:1px solid #0078d7;border-radius:4px;margin:2px;padding:4px 8px;font-size:11px;min-width:32px;' data-primary='${brandObj.primaryName}' data-brand='${brandObj.brand}' data-website='${brandObj.website || ''}' data-category='${categoryKey}'>${btnLabel}</button> `;
       });
       buttonsHtml += `</div>`;
-      $catControl.after(buttonsHtml);
+      $(catAnchor).after(buttonsHtml);
 
       // Button click handler for both gas station and charging station brands
       $('.gas-station-brand-btn, .charging-station-brand-btn').on('click', function () {
@@ -5597,15 +5893,15 @@ Text: "${text}"`;
 
         // Special handling for NOC button in Nepal
         if (primaryName === 'NOC' && isNepal && isGasStation) {
-          handleNOCButtonClick(wmeSDK, venueId, venue, lockRank);
+          safeAsync(handleNOCButtonClick)(wmeSDK, venueId, venue, lockRank);
           return; // Exit early for NOC
         }
 
         // Handle charging station or regular gas station brand updates
         if (isChargingStationBtn) {
-          handleChargingStationButtonClick(wmeSDK, venueId, venue, primaryName, brand, website, lockRank, countryBrands);
+          safeAsync(handleChargingStationButtonClick)(wmeSDK, venueId, venue, primaryName, brand, website, lockRank, countryBrands);
         } else {
-          handleGasStationButtonClick(wmeSDK, venueId, venue, primaryName, brand, website, lockRank, countryBrands);
+          safeAsync(handleGasStationButtonClick)(wmeSDK, venueId, venue, primaryName, brand, website, lockRank, countryBrands);
         }
       });
     }
@@ -5615,6 +5911,9 @@ Text: "${text}"`;
   async function registerSidebarScriptTab(wmeSDK) {
     // Register a script tab in the Scripts sidebar
     try {
+      // Cache the SDK lookups the synchronous HTML builders depend on.
+      await loadVenueCategoryNames();
+      await refreshMaxAllowedLockRank();
       const { tabLabel, tabPane } = await wmeSDK.Sidebar.registerScriptTab();
       // Add label/icon to the tab
       tabLabel.innerHTML = '<span style="display:flex;align-items:center;"><span style="font-size:16px;margin-right:4px;">⭐</span>POI Shortcuts</span>';
@@ -5632,37 +5931,14 @@ Text: "${text}"`;
         </div>`;
       // Add event listeners for GLE controls
       setTimeout(() => {
-        const cbEnableGLE = document.getElementById('_cbEnableGLE');
+        const cbEnableGLE = document.getElementById('_cbEnableGLEFork');
         if (cbEnableGLE) {
           // Restore checkbox state from localStorage
           cbEnableGLE.checked = !!gleEnabled;
           cbEnableGLE.addEventListener('change', function () {
-            // Save state to localStorage
-            localStorage.setItem('wme-poi-shortcuts-gle-enabled', JSON.stringify(this.checked));
-            if (this.checked) {
-              // Enable GLE functionality
-              if (GLE && typeof GLE.enable === 'function') {
-                GLE.enable();
-              }
-            } else {
-              // Disable GLE functionality completely
-              if (GLE && typeof GLE.disable === 'function') {
-                GLE.disable();
-              }
-              // Force map refresh to remove lingering highlights
-              setTimeout(() => {
-                if (typeof W !== 'undefined' && W.map && W.map.getOLMap()) {
-                  const olMap = W.map.getOLMap();
-                  if (olMap && typeof olMap.redraw === 'function') {
-                    olMap.redraw();
-                  }
-                }
-              }, 100);
-            }
-            // Update GLE enabled state
-            if (GLE) {
-              GLE.enabled = this.checked;
-            }
+            // Everything - persisted setting, GLE state, layer checkbox, PIE coexistence -
+            // is handled by the shared helper.
+            setGleEnabled(this.checked, 'the POI Shortcuts panel');
           });
         }
 
