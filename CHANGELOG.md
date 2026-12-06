@@ -2,6 +2,97 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2026.12.06.002] - 2026-12-06
+
+### Added
+- 3-tier write adapter for **Replace Speed Bump with Raised Crossing** (`replaceSpeedBumpWithRaisedCrosswalk`) while keeping all reads, validation, and verification on `wmeSDK` (async mode):
+  - **Tier 1 (`_tryReplaceViaFutureSdk`)**: Auto-detects future `wmeSDK.DataModel.PermanentHazards.addPermanentHazard` / `deletePermanentHazard` methods when Waze ships write support.
+  - **Tier 2 (`_tryReplaceViaLegacyAction`)**: Uses `W.model.actionManager.add` with `AddPermanentHazard` (`type: 15` = `RAISED_CROSSWALK`) + `Delete` wrapped in `Waze/Action/MultiAction` (single `Ctrl+Z` undo step) to preserve exact `geoJSONGeometry`, `segmentId`, and `direction` (`BOTH` / `FWD` / `REV`) with zero synthetic clicks.
+  - **Tier 3**: Retains the existing draw-tool + UI delete flow as a fallback if legacy `actionManager` is unavailable.
+- Passive `W.model.actionManager.add` spy (`_installLegacyHazardActionSpy`) and zero-side-effect constructor resolver (`_ensureAddPermanentHazardCtor`) to capture webpack-bundled `AddPermanentHazard` and `DeletePermanentHazard` constructors without mutating WME state or the undo stack.
+
+### Fixed
+- `_hazardExists()` and `_waitForHazardGone()` now treat `W.model.permanentHazards.getObjectById(id)?.state === 'DELETE'` as deleted. Previously, `wmeSDK.DataModel.PermanentHazards.getById()` still returned hazards staged for deletion before Save (without exposing `state`), causing duplicate delete retries and a false `"speed bump is still there — remove it manually"` warning even after the atomic `MultiAction` succeeded.
+
+### Verified on live WME
+- Confirmed `PermanentHazard` internal numeric types: `SPEED_BUMP = 1`, `RAISED_CROSSWALK = 15`.
+- Confirmed `Waze/Action/UpdateObject` with `{ type: 15 }` is rejected by WME (`"Cannot change type of Permanent Hazard"`), confirming Add + Delete is required.
+
+---
+
+## [2026.11.01.015] - 2026-11-01
+
+### Fixed
+- Direction inheritance reported `direction already REV` and then left the crossing at `BOTH`. The `checked` attribute on a `wz-checkable-chip` is not the state WME saves — it can be present on a chip the data model does not agree with. `_setHazardDirection(direction, hazardId)` now treats the SDK as the only source of truth:
+  - it returns immediately when `getById({ hazardId }).direction` already equals the wanted value;
+  - otherwise it clicks the mapped chip and **polls the SDK** for up to ~1.2 s;
+  - if the SDK still disagrees it clicks every other chip in turn and keeps whichever one makes the SDK report the wanted direction, logging `direction REV reached with chip value N (expected 2 — the chip order differs from the value mapping)` so the real mapping can be corrected later.
+- The delete-control search matched on a panel wrapper's `textContent`, which contains every label in the panel. That is how an unrelated element got clicked and *edited* the hazard (`unsaved edits 1 → 2`) instead of deleting it. Matching is now attribute-only (`title`, `data-testid`, `name`, `aria-label`) plus captions of at most 24 characters.
+
+### Added
+- `_hazardExists(id)` and `_describeControl(el)` helpers.
+- The post-keystroke log now states what actually happened: `after the Delete keystroke: hazard 3741731 still present, replacement -1737136518 still present (unsaved edits 1 → 2)`. If a Delete ever removes the wrong object it reads `replacement … GONE — Delete removed the wrong hazard`, which separates "the keystroke missed" from "the keystroke hit the wrong hazard".
+- The control-click branch logs the element it is about to click, e.g. `clicking <wz-button data-testid="…">`, so a mis-targeted click is obvious.
+
+---
+
+## [2026.11.01.014] - 2026-11-01
+
+### Fixed
+- Direction inheritance was skipped with `unknown direction "REV"`. The SDK docs (WME SDK beta **v2.378-2-g8a66e74b0a**, mirror `kid4rm90s/WME-SDK-Mirror`) define the field as `BasePermanentHazard.direction: RestrictionSegmentDirection | null` and that enum is exactly `{ BOTH: "BOTH", FWD: "FWD", REV: "REV" }` — shared with `Camera`, `SchoolZone` and `SegmentRestriction`. It is **not** `SegmentDirection` (`A_TO_B` / `B_TO_A` / `TWO_WAY`) and legacy `FORWARD` / `BACKWARD` never occur. `_DIRECTION_CHIP_VALUES` now maps `FWD → 1 (A→B)`, `REV → 2 (B→A)`, `BOTH → 3 (Two way)`, with `A_TO_B`/`B_TO_A`/`TWO_WAY`/`FORWARD`/`BACKWARD` accepted as aliases so a future rename cannot silently drop the direction.
+- The "chip not found" warning now prints each chip's `value`, selected marker and visible label, so a localization-dependent mismatch is diagnosable in one run.
+
+### Added
+- Stage logging around the two silent steps: `enabling the raised-crosswalk layer before deleting the source` and `removing source speed bump <id>…`. A run that appears to stop after the direction step can now be told apart from one that is stalled inside the layer switch or the delete.
+
+### Verified against the beta docs
+- `StandardPermanentHazard` = `{ direction, geometry, id, lockRank, modificationData, rank, segmentId, subTypes, type }`, where `type` is a union that includes `SPEED_BUMP` and `RAISED_CROSSWALK` — the converter's guard and its verification both use documented values.
+- `PermanentHazard = Camera | SchoolZone | StandardPermanentHazard`, so the read-then-verify approach covers every hazard shape.
+- `Editing` still has no delete: `clearSelection`, `getCurrentSaveMode`, `getRedoChangesCount`, `getSelection`, `getUnsavedChangesCount`, `isDrawingInProgress`, `isEditingAllowed`, `isPracticeModeOn`, `isSnapshotModeOn`, `lockEditing`, `releaseEditingLock`, `redo`, `save`, `setSelection`, `undo`, `undoAll`. Removal stays a UI action.
+- `DataModel.PermanentHazards` still exposes only `getAll`, `getById`, `getAllCameras`, `getCameraById`.
+
+---
+
+## [2026.11.01.013] - 2026-11-01
+
+### Added
+- The speed-bump → raised-crossing converter now tracks its work through the SDK's edit counter, `Editing.getUnsavedChangesCount()` ("the number of unsaved edits"), so the state of the change can be checked **before** saving:
+  - a baseline is taken before the placement, and the count is compared after the crossing appears — a new hazard that exists in the data model but did not grow the count is reported as *not staged for saving*;
+  - the count is snapshotted immediately before the Delete keystroke and again afterwards — an unchanged count proves the keystroke never reached WME's delete handler (a focus problem) rather than being rejected by the data model;
+  - the run finishes with `N unsaved edit(s) waiting for Save` in the console and a toast, so the number can be matched against WME's Save button before committing.
+- New helpers `_unsavedChanges()` (safe async wrapper returning `null` when the SDK cannot answer) and `_describeEditState(before, after)` (a compact `(unsaved edits 3 → 4)` suffix used by every delete-path log line).
+
+### Changed
+- Delete-path logging now always carries the edit count: `deleted with the Delete key (unsaved edits 3 → 4)`, `the Delete keystroke registered no edit (unsaved edits 3 → 3) — it never reached WME's delete handler`, and the same suffix on the editor-control and manual-cleanup paths.
+- `@version` bumped to `2026.11.01.013`.
+
+---
+
+## [2026.11.01.012] - 2026-11-01
+
+### Added
+- New shortcut **"Replace Speed Bump with Raised Crossing"** (`WMEPOI_speedbump-to-crosswalk`). Select a speed bump, press the key: the SDK reads its type, coordinates, segment and direction, WME's raised-crosswalk tool is armed, the crossing is placed on the bump's coordinates, the new hazard is verified in the data model, the direction is restored through the editor's direction chips, and **only then** is the speed bump deleted. The raised-crosswalk layer is switched on so the result is visible.
+- Added `speed-bump` to `_hazardLayerMap` / `_hazardEnglishFallback` (`layer-switcher-item_permanent_hazard_speed_bump`).
+- Direction is inherited through the real control: `div[data-testid="direction-editor"]` → `wz-chip-select` → `wz-checkable-chip` with `value` **1 = A→B**, **2 = B→A**, **3 = Two way**. The chip is clicked (host + inner `.wz-chip`), then re-read to confirm it carries `checked`. All lookups walk open shadow roots via `_sczDeepQueryAll`.
+- `_describeHazardEditor()` now reports section headers (`headline`/`subtitle`), icons, selects, direction chips and buttons — that dump is what identified the chip control and proved there is no hazard-type switch.
+- `_screenPixelFromLonLat()` resolves a lon/lat to **absolute screen pixels** using the documented SDK API — `Map.getPixelFromLonLat({ lonLat: { lon, lat } })`, falling back to `Map.getMapPixelFromLonLat({ lonLat })` plus the viewport rect, then to OpenLayers. `_mapViewportElement()` prefers `Map.getMapViewportElement()`. All calls are awaited (async mode) and results normalised from `{x,y}` / `[x,y]` / `{pixelX,pixelY}`. `_clickMapAtLonLat()` dispatches pointer/mouse events at those screen coordinates on `document.elementFromPoint(x, y)` — OpenLayers listens on whatever is painted at that pixel, so dispatching on the viewport itself can be ignored; the viewport is only the fallback.
+
+### Notes
+- The synthetic placement works: the canvas/viewport sequence places the crossing on the bump's own point (observed: source `[85.32946582, 27.65498466]` → created `[85.32946544, 27.65498495]`, ~4 cm apart, which is WME snapping to the segment). The earlier attempt failed because events were sent to `<div class="arrow--JHicq">`, a WME overlay that swallows clicks, and because a hazard tool needs a `pointermove` hover before the press.
+- The raised-crosswalk layer is now switched on **as soon as the crossing exists**, before the speed bump is removed. Previously it happened after the delete, so a failed delete left an invisible crossing and the run looked like it had added nothing.
+- Hazard editors are NOT inside `#edit-panel` (that panel is for venues/segments) — they render in `.permanent-hazard-feature-editor`. Every diagnostic that queried `#edit-panel` reported `(none)` for that reason; `_describeHazardEditor()` and `_findHazardDeleteControl()` now start from the hazard panel and work outwards (panel → sidebar → unambiguous document-wide shapes).
+- Deletion cannot use the SDK — verified against the official beta docs (`classes/index.SDK.PermanentHazards.html`): the class has exactly `getAll`, `getById`, `getAllCameras`, `getCameraById`, and `Editing` only exposes `clearSelection`/`getSelection`/`setSelection`/`save`/`undo`/`redo`. Deletion is therefore a UI action:
+  - the hazard is re-selected and `getSelection()` is checked (3 attempts) before any keystroke — pressing Delete on the new crossing would be destructive;
+  - `Editing.isDrawingInProgress()` is polled first, because **a still-armed draw tool turns Delete into "cancel the drawing"**, which is why earlier runs left the hazard in place; `isEditingAllowed()` is checked too;
+  - the key goes to the **map viewport** (an `Element` — WME calls `event.target.matches()`), never `document`;
+  - if that fails, the editor's delete control is clicked, searched panel → sidebar → unambiguous document-wide shapes;
+  - when nothing works, the log dumps sidebar controls, editor contents and `_describeDeleteRoute()` (the legacy `W.accelerators` surface), so the fallback can be wired without guessing.
+- `DataModel.PermanentHazards` is **read-only** (`getAll`, `getById`, `getAllCameras`, `getCameraById`) and `wme-sdk-plus` only adds school-zone creation, so a hazard can be neither re-typed nor created through the SDK. There is no in-editor hazard-type switch in this WME build either, hence the create-then-verify-then-delete order.
+- Ordering is deliberate: the old speed bump is deleted only after the replacement is confirmed near the original coordinates (60 m tolerance, existing ids excluded). If nothing is created — e.g. WME ignores the synthetic click — the user is asked to click the map, and if that also fails everything is left untouched.
+- If the synthetic click is ignored, the fallback is one manual click, which is inferior to the original intent (exact coordinates) but never destructive.
+
+---
+
 ## [2026.11.01.011] - 2026-11-01
 
 ### Changed

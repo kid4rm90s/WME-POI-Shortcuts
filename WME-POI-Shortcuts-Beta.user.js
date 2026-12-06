@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            WME POI Shortcuts Beta
 // @namespace       https://greasyfork.org/users/1087400
-// @version         2026.11.01.011
+// @version         2026.12.06.002
 // @description     Various UI changes to make editing faster and easier.
 // @author          kid4rm90s & copilot
 // @include         /^https:\/\/(www|beta)\.waze\.com\/(?!user\/)(.{2,6}\/)?editor\/?.*$/
@@ -51,6 +51,7 @@
       + The schedule is verified against the map data model, so success means it actually stuck<br>
       + Skips zones that already have a schedule instead of replacing it<br>
       + Less UI churn: no deselect/reselect when the schedule panel is already open<br>
+      + New shortcut: <b>Replace Speed Bump with Raised Crossing</b> — replaces a selected speed bump at the exact coordinates, segment, and direction<br>
       + and other minor bug fixes and improvements.<br><br>
   `;
   const scriptName = GM_info.script.name;
@@ -824,6 +825,10 @@
       // wait for the draw-menu automation. A failure here is harmless: _createSchoolZone()
       // re-runs _ensureSdkPlus() on demand.
       setTimeout(safeAsync(_ensureSdkPlus), 1500);
+
+      // Attach a passive spy on W.model.actionManager.add so PermanentHazard action
+      // constructors (AddPermanentHazard / DeletePermanentHazard) are captured if used.
+      _installLegacyHazardActionSpy();
     };
 
     if (await wmeSDK.State.isReady()) {
@@ -1488,6 +1493,7 @@
     'narrow-bridge': 'layer-switcher-item_permanent_hazard_narrow_bridge',
     'both-lanes-ending': 'layer-switcher-item_permanent_hazard_lane_ending',
     'both-shoulders-ending': 'layer-switcher-item_permanent_hazard_shoulder_ending',
+    'speed-bump': 'layer-switcher-item_permanent_hazard_speed_bump',
   };
 
   /**
@@ -1507,6 +1513,7 @@
     'narrow-bridge': 'Narrow Bridge',
     'both-lanes-ending': 'Lane End (abrupt)',
     'both-shoulders-ending': 'Shoulder End (abrupt)',
+    'speed-bump': 'Speed Bump',
   };
 
   function _getHazardLocalizedName(hazardKey) {
@@ -2600,6 +2607,1301 @@
     };
   }
 
+  // ===================================================================
+  // SPEED BUMP → RAISED CROSSWALK
+  // ===================================================================
+  //
+  // `DataModel.PermanentHazards` is read-only — getAll / getById / getAllCameras /
+  // getCameraById, verified on the live SDK — and wme-sdk-plus only adds school-zone
+  // creation, so a hazard can be neither re-typed nor created through the SDK.
+  //
+  // So the SDK is used for what it is good at: reading the speed bump's type, its exact
+  // coordinates, its segment and its direction, and then verifying the replacement in the
+  // data model. Creation goes through WME's own raised-crosswalk tool. The speed bump is
+  // deleted only AFTER the new hazard is confirmed, so a failed run never loses data.
+
+  // How far from the original point a new RAISED_CROSSWALK is still accepted as "ours".
+  // Generous on purpose: the placement is a human click unless the synthetic one lands.
+  const _SB_PLACE_TOLERANCE_M = 60;
+
+  /**
+   * Loose match of a hazard key against any WME-provided text.
+   * 'raised-crosswalk' must match "raised-crosswalk", "RAISED_CROSSWALK" and
+   * "Raised Pedestrian Crossing", so each word is matched on its stem (raise…, cross…).
+   * @param {string} text - id / title / label text.
+   * @param {string} key - Hazard key such as 'raised-crosswalk'.
+   * @returns {boolean} True when every word of the key appears.
+   */
+  function _matchesHazardKey(text, key) {
+    if (!text || !key) return false;
+    const haystack = String(text).toLowerCase();
+    return key.toLowerCase().split('-').every(function (word) {
+      return haystack.indexOf(word.slice(0, 5)) !== -1;
+    });
+  }
+
+  /** Names of the draw-menu entries, for diagnosing a WME DOM change. */
+  function _describeDrawMenu() {
+    const drawer = document.getElementById('drawer');
+    if (!drawer) return '(no #drawer)';
+    const items = Array.from(drawer.querySelectorAll('wz-menu-item'));
+    const names = items.map(function (el) {
+      return (el.getAttribute('item-id') || '?') + '="' +
+        (el.getAttribute('title') || el.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 22) + '"';
+    });
+    return items.length + ' items: ' + (names.length ? names.join(', ') : '(none)');
+  }
+
+  /**
+   * Arm WME's hazard tool by clicking its draw-menu entry.
+   *
+   * WME renders these controls inside web components, and the draw menu can be mounted
+   * while hidden, so the lookup walks open shadow roots and accepts a hidden match —
+   * clicking a hidden wz-menu-item still fires its handler, whereas requiring visibility
+   * made the previous version give up with "icons: (none)". The element is also matched by
+   * item-id / title / text, because the wz-icon name is not guaranteed to equal the
+   * hazard key (that is why `wz-icon[name="raised-crosswalk"]` was not found).
+   * @param {string} hazardKey - Hazard key such as 'raised-crosswalk'.
+   * @returns {boolean} True when something was clicked.
+   */
+  function _armHazardTool(hazardKey) {
+    // Draw-menu entries first (they start the creation flow), then the icon itself.
+    const icons = _sczDeepQueryAll('wz-icon[name]').filter(function (el) {
+      return _matchesHazardKey(el.getAttribute('name'), hazardKey);
+    });
+    const items = _sczDeepQueryAll('wz-menu-item').filter(function (el) {
+      return _matchesHazardKey(
+        (el.getAttribute('item-id') || '') + ' ' + (el.getAttribute('title') || '') + ' ' + (el.textContent || ''),
+        hazardKey);
+    });
+
+    const pick = function (list) {
+      return list.find(function (el) { return !!el.getClientRects().length; }) || list[0] || null;
+    };
+    const target = pick(items) || pick(icons);
+    if (!target) {
+      Logger.warn('[Speed Bump] no control matching "' + hazardKey + '" was found. drawer → ' +
+        _describeDrawMenu() + ' | editor → ' + _describeHazardEditor());
+      return false;
+    }
+
+    _sczClick(target);
+    Logger.info('[Speed Bump] armed the raised-crosswalk tool via <' + target.tagName.toLowerCase() + '> ' +
+      (target.getAttribute('item-id') || target.getAttribute('name') || '(no id)') +
+      (target.getClientRects().length ? '' : ' (hidden draw-menu entry)'));
+    return true;
+  }
+
+  /**
+   * Normalise whatever a pixel API returns into {x, y}.
+   * The SDK may hand back an array, {x,y} or {pixelX,pixelY}; OpenLayers returns an array.
+   * @param {*} raw - Return value of a pixel lookup.
+   * @returns {{x:number,y:number}|null} Pixel, or null when unusable.
+   */
+  function _toPixel(raw) {
+    if (!raw) return null;
+    if (Array.isArray(raw) && raw.length >= 2) return { x: Number(raw[0]), y: Number(raw[1]) };
+    if (typeof raw.x === 'number' && typeof raw.y === 'number') return { x: raw.x, y: raw.y };
+    if (typeof raw.pixelX === 'number' && typeof raw.pixelY === 'number') return { x: raw.pixelX, y: raw.pixelY };
+    if (typeof raw[0] === 'number' && typeof raw[1] === 'number') return { x: raw[0], y: raw[1] };
+    return null;
+  }
+
+  /**
+   * The element WME attaches its map interactions to.
+   * SDK first (`Map.getMapViewportElement()`, awaited because async mode returns a Promise),
+   * then the OpenLayers viewport, then a plain DOM query.
+   * @returns {Promise<Element|null>} The viewport element.
+   */
+  async function _mapViewportElement() {
+    const sdkMap = wmeSDK && wmeSDK.Map;
+    if (sdkMap && typeof sdkMap.getMapViewportElement === 'function') {
+      try {
+        const el = await sdkMap.getMapViewportElement();
+        if (el) return el;
+      } catch (e) {
+        Logger.warn('[Speed Bump] Map.getMapViewportElement failed:', e);
+      }
+    }
+    try {
+      const win = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+      const Wobj = typeof W !== 'undefined' && W ? W : win.W;
+      const olMap = Wobj && Wobj.map && typeof Wobj.map.getOLMap === 'function' ? Wobj.map.getOLMap() : null;
+      if (olMap && typeof olMap.getViewport === 'function') return olMap.getViewport();
+    } catch (e) { /* fall through to the DOM query */ }
+    return document.querySelector('.ol-viewport') || document.getElementById('map');
+  }
+
+  /**
+   * Resolve a lon/lat to ABSOLUTE screen pixels, ready for a synthetic click.
+   *
+   * Uses the documented SDK API: `getPixelFromLonLat({ lonLat })` already returns screen
+   * pixels, which is exactly what clientX/clientY need. `getMapPixelFromLonLat({ lonLat })`
+   * is the fallback — it returns pixels relative to the map component, so the viewport
+   * rectangle is added. OpenLayers is the last resort. All calls are awaited because the
+   * runtime may be in async mode, and results are normalised from {x,y} / [x,y] / {pixelX,pixelY}.
+   * @param {number} lon - Longitude.
+   * @param {number} lat - Latitude.
+   * @returns {Promise<{x:number,y:number}|null>} Screen pixel, or null.
+   */
+  async function _screenPixelFromLonLat(lon, lat) {
+    const sdkMap = wmeSDK && wmeSDK.Map;
+    const lonLat = { lon: lon, lat: lat };
+
+    if (sdkMap && typeof sdkMap.getPixelFromLonLat === 'function') {
+      try {
+        const pixel = _toPixel(await sdkMap.getPixelFromLonLat({ lonLat: lonLat }));
+        if (pixel) {
+          Logger.info('[Speed Bump] screen pixel from Map.getPixelFromLonLat: ' +
+            Math.round(pixel.x) + ',' + Math.round(pixel.y));
+          return pixel;
+        }
+      } catch (e) {
+        Logger.warn('[Speed Bump] Map.getPixelFromLonLat failed:', e);
+      }
+    }
+
+    if (sdkMap && typeof sdkMap.getMapPixelFromLonLat === 'function') {
+      try {
+        const pixel = _toPixel(await sdkMap.getMapPixelFromLonLat({ lonLat: lonLat }));
+        if (pixel) {
+          const viewport = await _mapViewportElement();
+          const rect = viewport ? viewport.getBoundingClientRect() : { left: 0, top: 0 };
+          Logger.info('[Speed Bump] screen pixel from Map.getMapPixelFromLonLat + viewport offset: ' +
+            Math.round(pixel.x) + ',' + Math.round(pixel.y));
+          return { x: rect.left + pixel.x, y: rect.top + pixel.y };
+        }
+      } catch (e) {
+        Logger.warn('[Speed Bump] Map.getMapPixelFromLonLat failed:', e);
+      }
+    }
+
+    try {
+      const win = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+      const Wobj = typeof W !== 'undefined' && W ? W : win.W;
+      const olMap = Wobj && Wobj.map && typeof Wobj.map.getOLMap === 'function' ? Wobj.map.getOLMap() : null;
+      if (olMap && typeof olMap.getPixelFromCoordinate === 'function' && typeof olMap.getViewport === 'function') {
+        const olProj = win.ol && win.ol.proj;
+        const pixel = _toPixel(olMap.getPixelFromCoordinate(olProj ? olProj.fromLonLat([lon, lat]) : [lon, lat]));
+        if (pixel) {
+          const rect = olMap.getViewport().getBoundingClientRect();
+          Logger.info('[Speed Bump] screen pixel from OpenLayers + viewport offset: ' +
+            Math.round(pixel.x) + ',' + Math.round(pixel.y));
+          return { x: rect.left + pixel.x, y: rect.top + pixel.y };
+        }
+      }
+    } catch (e) {
+      Logger.warn('[Speed Bump] OpenLayers pixel lookup failed:', e);
+    }
+
+    let methods = '(unreadable)';
+    try { methods = Object.getOwnPropertyNames(Object.getPrototypeOf(sdkMap)).join(', '); } catch (e) { /* keep placeholder */ }
+    Logger.warn('[Speed Bump] no lon/lat → pixel helper available. wmeSDK.Map methods: ' + methods);
+    return null;
+  }
+
+  /**
+   * Click the map at a lon/lat, so the armed hazard tool places the hazard on the same spot.
+   *
+   * Two things matter here, both learned the hard way:
+   *  1. The target must be the map **canvas / viewport**, not whatever paints at the pixel.
+   *     WME puts interactive overlays over the map (the first attempt hit
+   *     `<div class="arrow--JHicq">`), and those swallow the click, so OpenLayers never sees
+   *     it and the tool keeps waiting for a real click.
+   *  2. The tool needs a pointer MOVE at the position before the press — it draws its preview
+   *     from that and arms the click. A bare down/up at an unseen position is ignored.
+   *
+   * @param {number} lon - Longitude.
+   * @param {number} lat - Latitude.
+   * @param {Object} [options] - { useElementFromPoint: true } dispatches on the element under
+   *   the cursor instead of the canvas (second attempt).
+   * @returns {Promise<boolean>} True when the event sequence was dispatched.
+   */
+  async function _clickMapAtLonLat(lon, lat, options) {
+    try {
+      const pixel = await _screenPixelFromLonLat(lon, lat);
+      if (!pixel) {
+        Logger.warn('[Speed Bump] cannot map the coordinates to a pixel — a manual click will be needed.');
+        return false;
+      }
+
+      const win = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+      const viewport = await _mapViewportElement();
+      const hit = document.elementFromPoint(pixel.x, pixel.y);
+      const useHit = !!(options && options.useElementFromPoint);
+
+      const canvas = viewport ? viewport.querySelector('canvas') : null;
+      const target = useHit ? (hit || canvas || viewport) : (canvas || viewport || hit);
+      if (!target) {
+        Logger.warn('[Speed Bump] nothing at ' + Math.round(pixel.x) + ',' + Math.round(pixel.y) +
+          ' and no map viewport — a manual click will be needed.');
+        return false;
+      }
+
+      const base = {
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+        view: win,
+        clientX: pixel.x,
+        clientY: pixel.y,
+        screenX: pixel.x,
+        screenY: pixel.y,
+      };
+      const fire = function (type, extra) {
+        const isPointer = type.indexOf('pointer') === 0;
+        const Ctor = isPointer && win.PointerEvent ? win.PointerEvent : win.MouseEvent;
+        const opts = Object.assign({}, base,
+          isPointer ? { pointerId: 1, pointerType: 'mouse', isPrimary: true } : {},
+          extra || {});
+        target.dispatchEvent(new Ctor(type, opts));
+      };
+      const wait = function (ms) {
+        return new Promise(function (resolve) { setTimeout(resolve, ms); });
+      };
+
+      Logger.info('[Speed Bump] clicking <' + (target.tagName || '?').toLowerCase() +
+        (target.className && typeof target.className === 'string' ? '.' + target.className.split(' ')[0] : '') +
+        '> at ' + Math.round(pixel.x) + ',' + Math.round(pixel.y) +
+        (hit && hit !== target ? ' (overlay at that pixel bypassed: <' + (hit.tagName || '?').toLowerCase() + '>)' : ''));
+
+      // Hover first — this is what arms the tool and updates its preview.
+      fire('pointerover', { buttons: 0 });
+      fire('mouseover', { buttons: 0 });
+      fire('pointermove', { buttons: 0 });
+      fire('mousemove', { buttons: 0 });
+      await wait(120);
+      fire('pointermove', { buttons: 0 });
+      fire('mousemove', { buttons: 0 });
+      await wait(80);
+
+      fire('pointerdown', { button: 0, buttons: 1 });
+      fire('mousedown', { button: 0, buttons: 1 });
+      await wait(50);
+      fire('pointerup', { button: 0, buttons: 0 });
+      fire('mouseup', { button: 0, buttons: 0 });
+      fire('click', { button: 0, buttons: 0 });
+
+      Logger.info('[Speed Bump] synthetic move+click sequence sent at ' + lat + ',' + lon);
+      return true;
+    } catch (err) {
+      Logger.warn('[Speed Bump] synthetic map click failed:', err);
+      return false;
+    }
+  }
+
+  /** Metres between a hazard's geometry and a lon/lat pair. */
+  function _metersFromPoint(geometry, lon, lat) {
+    try {
+      if (!geometry || !Array.isArray(geometry.coordinates)) return Infinity;
+      const from = turf.point(geometry.coordinates);
+      const to = turf.point([lon, lat]);
+      return turf.distance(from, to, { units: 'meters' });
+    } catch (e) {
+      return Infinity;
+    }
+  }
+
+  /**
+   * Wait for a NEW hazard of the given type near a point.
+   * Pre-existing ids are excluded, so anything matching is the one we just placed.
+   * @param {string} type - Hazard type to look for.
+   * @param {Set<number>} excludeIds - Hazard ids that already existed.
+   * @param {number} lon - Longitude to measure from.
+   * @param {number} lat - Latitude to measure from.
+   * @param {number} tolerance - Maximum distance in metres.
+   * @param {number} timeoutMs - Give-up delay.
+   * @returns {Promise<Object|null>} The new hazard, or null.
+   */
+  async function _waitForNewHazard(type, excludeIds, lon, lat, tolerance, timeoutMs) {
+    const deadline = Date.now() + (timeoutMs || 0);
+    do {
+      let all = [];
+      try { all = (await wmeSDK.DataModel.PermanentHazards.getAll()) || []; } catch (e) { all = []; }
+      for (let i = 0; i < all.length; i++) {
+        const hazard = all[i];
+        if (!hazard || hazard.type !== type) continue;
+        if (hazard.id !== undefined && excludeIds.has(Number(hazard.id))) continue;
+        if (_metersFromPoint(hazard.geometry, lon, lat) <= tolerance) return hazard;
+      }
+      await new Promise(function (resolve) { setTimeout(resolve, 200); });
+    } while (Date.now() < deadline);
+    return null;
+  }
+
+  /**
+   * Describe what the currently open hazard editor renders, for diagnosing a WME DOM
+   * change. The SDK exposes no hazard write path, so the type control in this panel is the
+   * only way to convert a hazard in place — when it moves, this dump is what locates it
+   * again (icons / dropdowns / buttons, each keyed the way WME tags it).
+   * @returns {string} One-line summary for the console.
+   */
+  function _describeHazardEditor() {
+    // Hazards render in their own sidebar panel, which is NOT #edit-panel (that one is for
+    // venues/segments) — looking only in #edit-panel is why every field read "(none)".
+    const panel = document.querySelector('.permanent-hazard-feature-editor') ||
+      document.getElementById('edit-panel') || document.body;
+    const visible = (el) => !!el.getClientRects().length;
+    // WME's editor lives inside web components, so query through open shadow roots.
+    const findAll = function (selector) {
+      return panel === document.body ? _sczDeepQueryAll(selector) : _sczDeepQueryAll(selector, panel);
+    };
+
+    const icons = [];
+    findAll('wz-icon[name]').forEach(function (el) {
+      if (el.closest('#drawer') || !visible(el)) return;
+      icons.push(el.getAttribute('name'));
+    });
+
+    const selects = [];
+    findAll('wz-select').forEach(function (el) {
+      if (!visible(el)) return;
+      selects.push((el.getAttribute('data-testid') || '?') + '="' + (el.getAttribute('label') || '') + '"');
+    });
+
+    const buttons = [];
+    findAll('wz-button').forEach(function (el) {
+      if (!visible(el)) return;
+      const label = (el.getAttribute('title') || el.textContent || '').trim().slice(0, 24);
+      if (label) buttons.push(label);
+    });
+
+    // Hazard editors identify themselves through the section header, and the direction
+    // control is a wz-chip-select (checked chip carries an empty `checked` attribute).
+    const headers = [];
+    findAll('wz-section-header[headline]').forEach(function (el) {
+      if (!visible(el)) return;
+      headers.push(el.getAttribute('headline') + ' (' + (el.getAttribute('subtitle') || '') + ')');
+    });
+
+    const chips = [];
+    findAll('wz-checkable-chip[value]').forEach(function (el) {
+      if (!visible(el)) return;
+      chips.push(el.getAttribute('value') + (el.hasAttribute('checked') ? '*' : ''));
+    });
+
+    return 'headers: ' + (headers.length ? headers.join(', ') : '(none)') +
+      ' | icons: ' + (icons.length ? Array.from(new Set(icons)).join(', ') : '(none)') +
+      ' | selects: ' + (selects.length ? selects.join(', ') : '(none)') +
+      ' | chips: ' + (chips.length ? chips.join(', ') : '(none)') +
+      ' | buttons: ' + (buttons.length ? buttons.join(', ') : '(none)');
+  }
+
+  // WME's hazard editor encodes driving direction as chips: 1 = A→B, 2 = B→A, 3 = Two way.
+  //
+  // The SDK value is `BasePermanentHazard.direction: RestrictionSegmentDirection | null`, and
+  // the docs define that enum as exactly `{ BOTH: "BOTH", FWD: "FWD", REV: "REV" }`
+  // (`RestrictionSegmentDirection` — shared with cameras, school zones and segment
+  // restrictions). It is NOT SegmentDirection (`A_TO_B` / `B_TO_A` / `TWO_WAY`), and legacy
+  // WME values such as `FORWARD` / `BACKWARD` never appear. The aliases below are accepted so a
+  // future rename cannot silently drop the direction again.
+  const _DIRECTION_CHIP_VALUES = {
+    FWD: '1', REV: '2', BOTH: '3',
+    A_TO_B: '1', B_TO_A: '2', TWO_WAY: '3',
+    FORWARD: '1', BACKWARD: '2',
+  };
+
+  /**
+   * Set the driving direction of the freshly created crossing.
+   *
+   * A permanent-hazard editor renders `div[data-testid="direction-editor"]` containing a
+   * `wz-chip-select` with three `wz-checkable-chip` children (value 1 = A→B, 2 = B→A,
+   * 3 = Two way; the selected one carries an empty `checked` attribute). Everything sits
+   * behind open shadow roots, so the chips are found with _sczDeepQueryAll.
+   * @param {string} direction - RestrictionSegmentDirection: FWD, REV or BOTH.
+   * @returns {Promise<boolean>} True when the matching chip ended up checked.
+   */
+  async function _setHazardDirection(direction, hazardId) {
+    if (!direction) return true;
+    const wanted = _DIRECTION_CHIP_VALUES[String(direction).toUpperCase()];
+    if (!wanted) {
+      Logger.warn('[Speed Bump] unknown direction "' + direction + '" — leaving WME\'s default.');
+      return false;
+    }
+
+    // The SDK is the source of truth, not the DOM. A `wz-checkable-chip` can carry a stale or
+    // markup-only `checked` attribute (observed: chip value 2 looked checked while
+    // `getById().direction` was still BOTH), so every click is confirmed against the data model.
+    const sdkDirection = async function () {
+      if (hazardId === undefined || hazardId === null) return null;
+      try {
+        const hazard = await wmeSDK.DataModel.PermanentHazards.getById({ hazardId: Number(hazardId) });
+        return hazard ? hazard.direction : null;
+      } catch (e) { return null; }
+    };
+    const already = await sdkDirection();
+    if (already === direction) {
+      Logger.info('[Speed Bump] direction already ' + direction + ' (per the SDK)');
+      return true;
+    }
+
+    // The editor mounts right after the hazard is created; give it a moment.
+    let editor = null;
+    for (let attempt = 0; attempt < 10 && !editor; attempt++) {
+      editor = _sczDeepQuery('[data-testid="direction-editor"]');
+      if (!editor) await new Promise(function (resolve) { setTimeout(resolve, 150); });
+    }
+    if (!editor) {
+      Logger.warn('[Speed Bump] no direction editor found — leaving the direction as WME set it. ' +
+        _describeHazardEditor());
+      return false;
+    }
+
+    const chipDump = function () {
+      return _sczDeepQueryAll('wz-checkable-chip', editor).map(function (el) {
+        return el.getAttribute('value') + (el.hasAttribute('checked') ? '*' : '') +
+          ' "' + (el.textContent || '').trim().slice(0, 14) + '"';
+      }).join(', ');
+    };
+    const chipFor = function (value) {
+      return _sczDeepQueryAll('wz-checkable-chip', editor)
+        .find(function (el) { return el.getAttribute('value') === value; }) || null;
+    };
+    // wz-checkable-chip hosts expose no click of their own; the handler sits on the inner chip.
+    const clickChip = async function (value) {
+      const chip = chipFor(value);
+      if (!chip) return false;
+      chip.click();
+      const innerChip = chip.shadowRoot ? chip.shadowRoot.querySelector('.wz-chip') : null;
+      if (innerChip) innerChip.click();
+      await new Promise(function (resolve) { setTimeout(resolve, 300); });
+      return true;
+    };
+    const settled = async function () {
+      for (let i = 0; i < 8; i++) {
+        if ((await sdkDirection()) === direction) return true;
+        await new Promise(function (resolve) { setTimeout(resolve, 150); });
+      }
+      return false;
+    };
+
+    // First try the documented value mapping (1 = A→B / 2 = B→A / 3 = Two way).
+    await clickChip(wanted);
+    if (await settled()) {
+      Logger.info('[Speed Bump] direction set to ' + direction + ' with chip value ' + wanted);
+      return true;
+    }
+
+    // The chip values do not necessarily match the direction order, so fall back to trying
+    // every chip and keeping the one whose click makes the SDK report the wanted direction.
+    const values = _sczDeepQueryAll('wz-checkable-chip', editor)
+      .map(function (el) { return el.getAttribute('value'); })
+      .filter(function (value) { return value && value !== wanted; });
+    for (let i = 0; i < values.length; i++) {
+      await clickChip(values[i]);
+      if (await settled()) {
+        Logger.info('[Speed Bump] direction ' + direction + ' reached with chip value ' + values[i] +
+          ' (expected ' + wanted + ' — the chip order differs from the value mapping)');
+        return true;
+      }
+    }
+
+    Logger.warn('[Speed Bump] could not set direction ' + direction + '. chips: ' + chipDump() +
+      ' | SDK says: ' + (await sdkDirection()));
+    return false;
+  }
+
+  /**
+   * How many edits WME is holding that have not been saved yet
+   * (`Editing.getUnsavedChangesCount` — "the number of unsaved edits").
+   *
+   * This is the only SDK-visible proof that an action reached the undo stack, so it
+   * separates "the click did nothing" from "the change is staged but not saved yet".
+   * @returns {Promise<number|null>} Edit count, or null when the SDK cannot answer.
+   */
+  async function _unsavedChanges() {
+    try {
+      const count = await wmeSDK.Editing.getUnsavedChangesCount();
+      return typeof count === 'number' && isFinite(count) ? count : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  /** Human-readable "before → after" edit count for the console log. */
+  function _describeEditState(before, after) {
+    if (before === null && after === null) return '';
+    return ' (unsaved edits ' + (before === null ? '?' : before) + ' → ' +
+      (after === null ? '?' : after) + ')';
+  }
+
+  /**
+   * Does this hazard still exist (and is NOT staged for deletion) in the data model?
+   * WME keeps deleted PermanentHazards in `W.model.permanentHazards` with `state === 'DELETE'`
+   * until Save, and `wmeSDK.DataModel.PermanentHazards.getById` still returns them without
+   * exposing `state` — so check `legacyObj.state === 'DELETE'` as well.
+   */
+  async function _hazardExists(hazardId) {
+    if (hazardId === undefined || hazardId === null) return false;
+    const numericId = Number(hazardId);
+    try {
+      const sdkObj = await wmeSDK.DataModel.PermanentHazards.getById({ hazardId: numericId });
+      if (!sdkObj) return false;
+      const Wobj = _getLegacyW();
+      const repo = Wobj && Wobj.model && Wobj.model.permanentHazards;
+      const legacyObj = repo && typeof repo.getObjectById === 'function'
+        ? repo.getObjectById(numericId)
+        : null;
+      if (legacyObj && legacyObj.state === 'DELETE') return false;
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  /** Poll until a hazard leaves the data model or is marked `state === 'DELETE'`. */
+  async function _waitForHazardGone(hazardId, timeoutMs) {
+    const deadline = Date.now() + (timeoutMs || 1500);
+    while (Date.now() < deadline) {
+      if (!(await _hazardExists(hazardId))) return true;
+      await new Promise(function (resolve) { setTimeout(resolve, 150); });
+    }
+    return false;
+  }
+
+  /** Visible controls in the sidebar, for locating the delete affordance. */
+  function _describeSidebarControls() {
+    const sidebar = document.getElementById('sidebarContent') ||
+      document.getElementById('sidebar') || document.body;
+    const buttons = [];
+    _sczDeepQueryAll('wz-button', sidebar).forEach(function (el) {
+      if (!el.getClientRects().length) return;
+      const label = (el.getAttribute('title') || el.getAttribute('data-testid') || el.textContent || '').trim().slice(0, 20);
+      if (label) buttons.push(label);
+    });
+    const icons = [];
+    _sczDeepQueryAll('i[class*="w-icon"]', sidebar).forEach(function (el) {
+      if (!el.getClientRects().length) return;
+      const match = (el.className || '').match(/w-icon-[a-z-]+/);
+      if (match) icons.push(match[0]);
+    });
+    return 'buttons: ' + (buttons.length ? Array.from(new Set(buttons)).slice(0, 25).join(', ') : '(none)') +
+      ' | icons: ' + (icons.length ? Array.from(new Set(icons)).slice(0, 25).join(', ') : '(none)');
+  }
+
+  /** Short descriptor of a clicked control, for the log. */
+  function _describeControl(el) {
+    if (!el) return '(none)';
+    const attrs = ['data-testid', 'title', 'aria-label', 'name', 'value']
+      .map(function (name) {
+        const value = el.getAttribute(name);
+        return value ? ' ' + name + '="' + value + '"' : '';
+      }).join('');
+    return '<' + el.tagName.toLowerCase() + attrs + '>';
+  }
+
+  /**
+   * The delete control for a hazard. `Editing` has no delete API (clearSelection /
+   * setSelection / save / undo / redo only), so this is a UI control.
+   * Searched from the hazard panel outwards: the panel itself, then the whole sidebar, then
+   * a document-wide fallback for the two unambiguous shapes (trash icon, delete testid).
+   * @returns {Element|null} Clickable control, or null.
+   */
+  function _findHazardDeleteControl() {
+    const roots = [];
+    const hazardEditor = document.querySelector('.permanent-hazard-feature-editor');
+    if (hazardEditor) roots.push(hazardEditor);
+    const sidebar = document.getElementById('sidebarContent') || document.getElementById('sidebar');
+    if (sidebar) roots.push(sidebar);
+
+    const label = function (el) {
+      // Attribute matching only. The panel-wide `textContent` of a wrapper contains every label
+      // in the panel, which is how an unrelated element got clicked and *edited* the hazard
+      // instead of deleting it. Short captions are still allowed (e.g. a "Remove" button).
+      const text = (el.textContent || '').trim();
+      return ((el.getAttribute('title') || '') + ' ' + (el.getAttribute('data-testid') || '') +
+        ' ' + (el.getAttribute('name') || '') + ' ' + (el.getAttribute('aria-label') || '') +
+        (text && text.length <= 24 ? ' ' + text : '')).toLowerCase();
+    };
+    const clickable = function (el) {
+      return el && el.getClientRects().length ? (el.closest('wz-button') || el) : null;
+    };
+
+    for (let r = 0; r < roots.length; r++) {
+      const buttons = _sczDeepQueryAll('wz-button', roots[r]);
+      for (let i = 0; i < buttons.length; i++) {
+        if (/delete|remove|trash|bin/.test(label(buttons[i])) && buttons[i].getClientRects().length) {
+          return buttons[i];
+        }
+      }
+      const icons = _sczDeepQueryAll('i[class*="w-icon"], wz-icon[name]', roots[r]);
+      for (let i = 0; i < icons.length; i++) {
+        if (/delete|trash|bin/.test(label(icons[i])) && icons[i].getClientRects().length) {
+          const control = clickable(icons[i]);
+          if (control) return control;
+        }
+      }
+    }
+
+    // Last resort: the unmistakable shapes, wherever they are.
+    const trash = _sczDeepQueryAll('i.w-icon-trash, i.w-icon-delete, [data-testid*="delete"]');
+    for (let i = 0; i < trash.length; i++) {
+      const control = clickable(trash[i]);
+      if (control) return control;
+    }
+    return null;
+  }
+
+  /**
+   * What the legacy accelerator API exposes for deleting.
+   * The SDK has no hazard delete (PermanentHazards is read-only and Editing only exposes
+   * clearSelection/setSelection/save/undo/redo), so the fallback is WME's own accelerator
+   * action. This dump is what identifies it when the key path does not take.
+   * @returns {string} One-line summary for the console.
+   */
+  function _describeDeleteRoute() {
+    try {
+      const win = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+      const Wobj = typeof W !== 'undefined' && W ? W : win.W;
+      if (!Wobj || !Wobj.accelerators) return 'accelerators: (unavailable)';
+      const keys = Object.keys(Wobj.accelerators).slice(0, 15).join(', ');
+      const actions = Wobj.accelerators.Actions ? Object.keys(Wobj.accelerators.Actions)
+        .filter(function (k) { return /del|remove|erase/i.test(k); }).join(', ') : '(no Actions)';
+      return 'accelerators: [' + keys + '] delete-like actions: ' + (actions || '(none)');
+    } catch (e) {
+      return 'accelerators: (error ' + e.message + ')';
+    }
+  }
+
+  /**
+   * Delete a hazard through WME: select it, press Delete, and confirm it left the data model.
+   *
+   * The key event is dispatched on an *Element* (document.body), never on `document`.
+   * WME's shortcut handler runs `isEventInsideInput(event)` which calls
+   * `event.target.matches(...)`; a Document target has no `.matches`, so dispatching on
+   * document threw `TypeError: t.matches is not a function` and swallowed the delete.
+   * If the shortcut does nothing, the editor's own delete control is clicked instead.
+   * @param {number} hazardId - Hazard to remove.
+   * @param {number} [otherHazardId] - The replacement hazard, so a Delete that hits the wrong
+   *   object is visible in the log instead of looking like "nothing happened".
+   * @returns {Promise<boolean>} True when the hazard is gone.
+   */
+  async function _deleteHazard(hazardId, otherHazardId) {
+    // Re-select and CONFIRM: the crossing creation moved the selection, and pressing Delete
+    // on the wrong selection would be destructive.
+    let selectionOk = false;
+    for (let attempt = 0; attempt < 3 && !selectionOk; attempt++) {
+      try {
+        await wmeSDK.Editing.setSelection({ selection: { objectType: 'permanentHazard', ids: [hazardId] } });
+      } catch (e) {
+        Logger.warn('[Speed Bump] could not re-select the speed bump for deletion:', e);
+      }
+      await new Promise(function (resolve) { setTimeout(resolve, 300); });
+      let selection = null;
+      try { selection = await wmeSDK.Editing.getSelection(); } catch (e) { selection = null; }
+      selectionOk = !!(selection && selection.objectType === 'permanentHazard' &&
+        selection.ids && String(selection.ids[0]) === String(hazardId));
+    }
+    if (!selectionOk) {
+      Logger.warn('[Speed Bump] could not select hazard ' + hazardId + ' for deletion — leaving it in place.');
+      return false;
+    }
+
+    // A draw tool that is still armed turns Delete into "cancel the drawing", which is why
+    // the hazard survived earlier runs. `Editing.isDrawingInProgress()` is the documented
+    // signal — wait for the tool to settle before pressing anything.
+    try {
+      for (let i = 0; i < 10; i++) {
+        if (!(await wmeSDK.Editing.isDrawingInProgress())) break;
+        await new Promise(function (resolve) { setTimeout(resolve, 150); });
+      }
+      if (await wmeSDK.Editing.isDrawingInProgress()) {
+        Logger.warn('[Speed Bump] a draw tool is still active — Delete may cancel the drawing instead of removing the hazard.');
+      }
+      if (!(await wmeSDK.Editing.isEditingAllowed())) {
+        Logger.warn('[Speed Bump] editing is not allowed right now; skipping the delete.');
+        return false;
+      }
+    } catch (e) { /* synchronous SDK or unavailable — carry on */ }
+
+    // Snapshot the unsaved-edit count: if Delete registers nothing, the count will not move
+    // and we know the keystroke never reached WME's handler (focus, not data).
+    const editsBeforeDelete = await _unsavedChanges();
+
+    // The map has to own the keystroke for WME's shortcut handler to act, so target the map
+    // viewport (an Element, never `document`: WME calls event.target.matches(...)).
+    const viewport = await _mapViewportElement();
+    const keyTarget = viewport || document.body;
+    try { if (typeof keyTarget.focus === 'function') keyTarget.focus(); } catch (e) { /* not focusable */ }
+    ['keydown', 'keyup'].forEach(function (type) {
+      keyTarget.dispatchEvent(new KeyboardEvent(type, {
+        key: 'Delete', code: 'Delete', keyCode: 46, which: 46, bubbles: true, cancelable: true,
+      }));
+    });
+    if (await _waitForHazardGone(hazardId, 1500)) {
+      Logger.info('[Speed Bump] speed bump ' + hazardId + ' deleted with the Delete key' +
+        _describeEditState(editsBeforeDelete, await _unsavedChanges()));
+      return true;
+    }
+
+    const editsAfterKey = await _unsavedChanges();
+    const keyRegistered = editsBeforeDelete !== null && editsAfterKey !== null &&
+      editsAfterKey !== editsBeforeDelete;
+    const replacementState = otherHazardId === undefined || otherHazardId === null ? ''
+      : ', replacement ' + otherHazardId +
+        (await _hazardExists(otherHazardId)
+          ? ' still present'
+          : ' GONE — Delete removed the wrong hazard') + '.';
+    Logger.info('[Speed Bump] after the Delete keystroke: hazard ' + hazardId +
+      (await _hazardExists(hazardId) ? ' still present' : ' gone') + replacementState +
+      _describeEditState(editsBeforeDelete, editsAfterKey));
+    if (!keyRegistered) {
+      Logger.warn('[Speed Bump] the Delete keystroke registered no edit' +
+        _describeEditState(editsBeforeDelete, editsAfterKey) +
+        ' — it never reached WME\'s delete handler.');
+    }
+
+    const control = _findHazardDeleteControl();
+    if (!control) {
+      Logger.warn('[Speed Bump] Delete key did not remove hazard ' + hazardId +
+        ' and no delete control was found. sidebar → ' + _describeSidebarControls() +
+        ' | editor → ' + _describeHazardEditor() + ' | ' + _describeDeleteRoute());
+      return false;
+    }
+    Logger.info('[Speed Bump] Delete key had no effect — clicking ' + _describeControl(control));
+    _sczClick(control);
+    if (await _waitForHazardGone(hazardId, 1500)) {
+      Logger.info('[Speed Bump] speed bump ' + hazardId + ' deleted with the editor control' +
+        _describeEditState(editsAfterKey, await _unsavedChanges()));
+      return true;
+    }
+    Logger.warn('[Speed Bump] clicked the delete control but hazard ' + hazardId + ' is still present' +
+      _describeEditState(editsBeforeDelete, await _unsavedChanges()) + '. sidebar → ' +
+      _describeSidebarControls());
+    return false;
+  }
+
+  // -------------------------------------------------------------------
+  // LEGACY ACTION ADAPTER + FUTURE WME SDK ADAPTER FOR PERMANENT HAZARDS
+  // -------------------------------------------------------------------
+  // Verified on live WME:
+  //   - SPEED_BUMP = 1, RAISED_CROSSWALK = 15 (same attribute schema)
+  //   - UpdateObject({ type: 15 }) is rejected by WME's server
+  //     ("Cannot change type of Permanent Hazard"), so replacement MUST be Add + Delete.
+  //   - AddPermanentHazard / DeletePermanentHazard are webpack-bundled (not in W.require),
+  //     while MultiAction is available via require('Waze/Action/MultiAction').
+  //
+  // Strategy order:
+  //   Tier 1: Future official WME SDK write APIs on wmeSDK.DataModel.PermanentHazards
+  //   Tier 2: Legacy W.model.actionManager.add (AddPermanentHazard + DeletePermanentHazard/MultiAction)
+  //   Tier 3: Existing DOM/UI draw-tool + delete fallback below
+
+  const _LEGACY_HAZARD_TYPE = {
+    SPEED_BUMP: 1,
+    RAISED_CROSSWALK: 15,
+  };
+
+  const _legacyHazardCache = {
+    PermanentHazard: null,
+    AddPermanentHazard: null,
+    DeletePermanentHazard: null,
+    spyInstalled: false,
+  };
+
+  function _getLegacyW() {
+    try {
+      const win = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+      if (win && win.W) return win.W;
+      if (typeof W !== 'undefined' && W) return W;
+    } catch (e) { /* unavailable */ }
+    return null;
+  }
+
+  function _getLegacyRequire() {
+    try {
+      const win = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+      if (win && typeof win.require === 'function') return win.require.bind(win);
+      if (typeof require === 'function') return require;
+    } catch (e) { /* unavailable */ }
+    return null;
+  }
+
+  function _tryLegacyRequire(modulePath) {
+    const req = _getLegacyRequire();
+    if (!req) return null;
+    try {
+      return req(modulePath) || null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  /**
+   * Inspect a WME action (and any MultiAction children) to passively capture
+   * AddPermanentHazard, DeletePermanentHazard, and PermanentHazard constructors.
+   * @param {Object} action - Action passed to W.model.actionManager.add.
+   */
+  function _inspectLegacyAction(action) {
+    if (!action || typeof action !== 'object') return;
+
+    if (Array.isArray(action.actions)) {
+      for (let i = 0; i < action.actions.length; i++) {
+        _inspectLegacyAction(action.actions[i]);
+      }
+    }
+
+    const name = typeof action.actionName === 'string' ? action.actionName : '';
+    const obj = action.object;
+
+    if (name === 'ADD_PERMANENT_HAZARD') {
+      if (!_legacyHazardCache.AddPermanentHazard && typeof action.constructor === 'function') {
+        _legacyHazardCache.AddPermanentHazard = action.constructor;
+        Logger.info('[Speed Bump] captured AddPermanentHazard constructor');
+      }
+      if (!_legacyHazardCache.PermanentHazard && obj && obj.type === 'permanentHazard' &&
+          typeof obj.constructor === 'function') {
+        _legacyHazardCache.PermanentHazard = obj.constructor;
+      }
+    } else if (/^DELETE_PERMANENT_HAZARD$/i.test(name) ||
+               (/^DELETE_OBJECT$/i.test(name) && obj && obj.type === 'permanentHazard')) {
+      if (!_legacyHazardCache.DeletePermanentHazard && typeof action.constructor === 'function') {
+        _legacyHazardCache.DeletePermanentHazard = action.constructor;
+        Logger.info('[Speed Bump] captured ' + name + ' constructor for PermanentHazard');
+      }
+    }
+  }
+
+  /** Scan WME's existing undo stack in case a hazard was already added/deleted this session. */
+  function _scanLegacyActionHistory() {
+    try {
+      const Wobj = _getLegacyW();
+      const actions = Wobj && Wobj.model && Wobj.model.actionManager && Wobj.model.actionManager.actions;
+      if (Array.isArray(actions)) {
+        for (let i = 0; i < actions.length; i++) {
+          _inspectLegacyAction(actions[i]);
+        }
+      }
+    } catch (e) { /* ignore */ }
+  }
+
+  /**
+   * Install a lightweight, idempotent spy on W.model.actionManager.add so we capture
+   * AddPermanentHazard / DeletePermanentHazard constructors whenever WME dispatches them.
+   */
+  function _installLegacyHazardActionSpy() {
+    if (_legacyHazardCache.spyInstalled) return;
+    try {
+      const Wobj = _getLegacyW();
+      const am = Wobj && Wobj.model && Wobj.model.actionManager;
+      if (!am || typeof am.add !== 'function') return;
+
+      const origAdd = am.add;
+      am.add = function (action) {
+        try { _inspectLegacyAction(action); } catch (e) { /* never interfere with WME */ }
+        return origAdd.apply(this, arguments);
+      };
+      _legacyHazardCache.spyInstalled = true;
+      _scanLegacyActionHistory();
+    } catch (e) {
+      Logger.warn('[Speed Bump] could not install legacy actionManager spy:', e);
+    }
+  }
+
+  /**
+   * Resolve the AddPermanentHazard constructor without mutating WME state or the undo stack.
+   * Falls back to a zero-side-effect intercepted probe through wme-sdk-plus's addSchoolZone
+   * (which constructs `new AddPermanentHazard(new PermanentHazard(...))` and hands it to
+   * `W.model.actionManager.add`, where our temporary stub captures it and aborts before commit).
+   * @returns {Promise<Function|null>} AddPermanentHazard constructor, or null.
+   */
+  async function _ensureAddPermanentHazardCtor() {
+    _installLegacyHazardActionSpy();
+    _scanLegacyActionHistory();
+    if (_legacyHazardCache.AddPermanentHazard) return _legacyHazardCache.AddPermanentHazard;
+
+    const requiredCtor = _tryLegacyRequire('Waze/Action/AddPermanentHazard');
+    if (typeof requiredCtor === 'function') {
+      _legacyHazardCache.AddPermanentHazard = requiredCtor;
+      return requiredCtor;
+    }
+
+    // Probe via wme-sdk-plus without committing anything to WME's data model or undo stack.
+    try {
+      await _ensureSdkPlus();
+      const addSchoolZone = _getAddSchoolZoneFn();
+      const Wobj = _getLegacyW();
+      const am = Wobj && Wobj.model && Wobj.model.actionManager;
+      if (addSchoolZone && am && typeof am.add === 'function') {
+        const origAdd = am.add;
+        let captured = null;
+        am.add = function (action) {
+          captured = action;
+          return false; // abort before doAction() so nothing is added or staged
+        };
+        try {
+          addSchoolZone({
+            geometry: {
+              type: 'Polygon',
+              coordinates: [[[0, 0], [0, 0.0001], [0.0001, 0.0001], [0, 0]]],
+            },
+            name: '',
+            speedLimit: 20,
+            excludedRoadTypes: [],
+          });
+        } finally {
+          am.add = origAdd;
+        }
+        if (captured) _inspectLegacyAction(captured);
+      }
+    } catch (e) {
+      Logger.warn('[Speed Bump] intercepted AddPermanentHazard probe failed:', e);
+    }
+
+    return _legacyHazardCache.AddPermanentHazard || null;
+  }
+
+  /**
+   * Tier 1 (future): Official WME SDK write path once DataModel.PermanentHazards
+   * gains addPermanentHazard / deletePermanentHazard methods.
+   * @param {Object} source - SDK PermanentHazard object for the speed bump.
+   * @param {string} targetSdkType - e.g. 'RAISED_CROSSWALK'.
+   * @returns {Promise<{handled:boolean, created?:Object|null, deleted?:boolean}>}
+   */
+  async function _tryReplaceViaFutureSdk(source, targetSdkType) {
+    const ph = wmeSDK && wmeSDK.DataModel && wmeSDK.DataModel.PermanentHazards;
+    if (!ph || typeof ph.addPermanentHazard !== 'function' || typeof ph.deletePermanentHazard !== 'function') {
+      return { handled: false };
+    }
+
+    try {
+      Logger.info('[Speed Bump] using official WME SDK PermanentHazards write API');
+      const newId = await ph.addPermanentHazard({
+        type: targetSdkType,
+        geometry: source.geometry,
+        segmentId: source.segmentId,
+        direction: source.direction || 'BOTH',
+      });
+      const created = newId !== undefined && newId !== null
+        ? await ph.getById({ hazardId: Number(newId) })
+        : null;
+      if (!created) {
+        Logger.warn('[Speed Bump] SDK addPermanentHazard did not return a readable hazard — falling back');
+        return { handled: false };
+      }
+
+      await ensureHazardLayersEnabled(_hazardLayerMap['raised-crosswalk']);
+      await ph.deletePermanentHazard({ hazardId: Number(source.id) });
+      const deleted = !(await _hazardExists(source.id));
+      return { handled: true, created: created, deleted: deleted };
+    } catch (e) {
+      Logger.warn('[Speed Bump] official SDK write path failed, falling back:', e);
+      return { handled: false };
+    }
+  }
+
+  /**
+   * Tier 2 (current primary): Replace via legacy W.model.actionManager.add using
+   * AddPermanentHazard (+ DeletePermanentHazard wrapped in MultiAction once captured).
+   * @param {Object} source - SDK PermanentHazard object for the speed bump.
+   * @param {number|null} editsBefore - Baseline unsaved edit count.
+   * @returns {Promise<{handled:boolean, created?:Object|null, deleted?:boolean}>}
+   */
+  async function _tryReplaceViaLegacyAction(source, editsBefore) {
+    const Wobj = _getLegacyW();
+    const am = Wobj && Wobj.model && Wobj.model.actionManager;
+    const repo = Wobj && Wobj.model && Wobj.model.permanentHazards;
+    if (!am || typeof am.add !== 'function' || !repo || typeof repo.getObjectById !== 'function') {
+      return { handled: false };
+    }
+
+    const legacySource = repo.getObjectById(Number(source.id));
+    if (!legacySource || !legacySource.attributes) {
+      Logger.warn('[Speed Bump] legacy W.model.permanentHazards could not find hazard ' + source.id);
+      return { handled: false };
+    }
+
+    const PermanentHazardCtor = legacySource.constructor || _legacyHazardCache.PermanentHazard;
+    const AddPermanentHazardCtor = await _ensureAddPermanentHazardCtor();
+    if (!PermanentHazardCtor || !AddPermanentHazardCtor) {
+      Logger.info('[Speed Bump] legacy AddPermanentHazard constructor unavailable — falling back to UI flow');
+      return { handled: false };
+    }
+
+    const coords = source.geometry && source.geometry.coordinates;
+    const srcAttrs = legacySource.attributes;
+    const newAttrs = {
+      type: _LEGACY_HAZARD_TYPE.RAISED_CROSSWALK,
+      geoJSONGeometry: {
+        type: 'Point',
+        coordinates: [Number(coords[0]), Number(coords[1])],
+      },
+      segmentId: srcAttrs.segmentId !== undefined && srcAttrs.segmentId !== null
+        ? srcAttrs.segmentId
+        : (source.segmentId !== undefined ? source.segmentId : null),
+      direction: srcAttrs.direction || source.direction || 'BOTH',
+      subTypes: [],
+      excludedRoadTypes: [],
+    };
+
+    try {
+      const newHazard = new PermanentHazardCtor(newAttrs);
+      const addAction = new AddPermanentHazardCtor(newHazard);
+      const DeleteCtor = _legacyHazardCache.DeletePermanentHazard;
+      const MultiAction = _tryLegacyRequire('Waze/Action/MultiAction');
+
+      let usedAtomicMulti = false;
+      if (DeleteCtor && typeof MultiAction === 'function') {
+        try {
+          const deleteAction = new DeleteCtor(legacySource);
+          const multi = new MultiAction([addAction, deleteAction]);
+          am.add(multi);
+          usedAtomicMulti = true;
+          Logger.info('[Speed Bump] dispatched atomic MultiAction (AddPermanentHazard + Delete)');
+        } catch (multiErr) {
+          Logger.warn('[Speed Bump] atomic MultiAction failed, retrying Add alone:', multiErr);
+          usedAtomicMulti = false;
+        }
+      }
+
+      if (!usedAtomicMulti) {
+        am.add(addAction);
+        Logger.info('[Speed Bump] dispatched AddPermanentHazard via W.model.actionManager.add');
+      }
+
+      const rawNewId = typeof newHazard.getID === 'function'
+        ? newHazard.getID()
+        : (newHazard.attributes ? newHazard.attributes.id : null);
+
+      let created = null;
+      if (rawNewId !== undefined && rawNewId !== null) {
+        try {
+          created = await wmeSDK.DataModel.PermanentHazards.getById({ hazardId: Number(rawNewId) });
+        } catch (e) { created = null; }
+      }
+      if (!created) {
+        Logger.warn('[Speed Bump] AddPermanentHazard ran but new hazard was not readable via SDK (id=' + rawNewId + ')');
+        return { handled: false };
+      }
+
+      const editsAfterCreate = await _unsavedChanges();
+      Logger.info('[Speed Bump] legacy action created raised crossing id=' + created.id +
+        ' (direction ' + (created.direction || '?') + ', segment ' + (created.segmentId || '?') + ')' +
+        _describeEditState(editsBefore, editsAfterCreate));
+
+      // Make the new crossing visible BEFORE deleting the old speed bump.
+      await ensureHazardLayersEnabled(_hazardLayerMap['raised-crosswalk']);
+
+      let deleted = !(await _hazardExists(source.id));
+      if (!deleted && DeleteCtor) {
+        try {
+          am.add(new DeleteCtor(legacySource));
+          deleted = !(await _hazardExists(source.id));
+          if (deleted) {
+            Logger.info('[Speed Bump] deleted source speed bump ' + source.id + ' via captured Delete action');
+          }
+        } catch (delErr) {
+          Logger.warn('[Speed Bump] captured Delete action failed, falling back to UI delete:', delErr);
+        }
+      }
+      if (!deleted) {
+        // On the very first replacement in a session, this triggers WME's own delete action,
+        // which our passive spy on W.model.actionManager.add captures for future runs.
+        deleted = await _deleteHazard(Number(source.id), Number(created.id));
+      }
+
+      return { handled: true, created: created, deleted: deleted };
+    } catch (err) {
+      Logger.warn('[Speed Bump] legacy action replacement failed, falling back to UI flow:', err);
+      return { handled: false };
+    }
+  }
+
+  /**
+   * Replace the selected speed bump with a raised pedestrian crossing at the same spot.
+   *
+   * Reads and verifies the hazard through the WME SDK, then dispatches through a 3-tier
+   * write adapter:
+   *   1. Official WME SDK write APIs (when Waze ships them)
+   *   2. Legacy W.model.actionManager.add (AddPermanentHazard + Delete / MultiAction)
+   *   3. DOM draw-tool + delete fallback (if legacy actionManager is unavailable)
+   * The speed bump is deleted only after the new crossing is confirmed, so a failed run
+   * never destroys data.
+   * @returns {Promise<boolean>} True when a crossing was created.
+   */
+  async function replaceSpeedBumpWithRaisedCrosswalk() {
+    function warnUser(message) {
+      Logger.warn('[Speed Bump] ' + message);
+      try {
+        WazeToastr.Alerts.warning('POI Shortcut', message, false, false, 4000);
+      } catch (e) { Logger.warn('WazeToastr.Alerts.warning failed:', e); }
+    }
+    function info(message, ms) {
+      try {
+        WazeToastr.Alerts.info('POI Shortcut', message, false, false, ms || 3000);
+      } catch (e) { Logger.warn('WazeToastr.Alerts.info failed:', e); }
+    }
+
+    try {
+      // 1. SDK read: the selection has to be a speed bump and editing must be allowed.
+      try {
+        if (!(await wmeSDK.Editing.isEditingAllowed())) {
+          warnUser('Editing is not allowed right now.');
+          return false;
+        }
+      } catch (e) { /* carry on if unavailable */ }
+
+      const selection = await wmeSDK.Editing.getSelection();
+      if (!selection || selection.objectType !== 'permanentHazard' ||
+          !selection.ids || selection.ids.length !== 1) {
+        warnUser('Select a single <b>speed bump</b> on the map first.');
+        return false;
+      }
+
+      const hazardId = Number(selection.ids[0]);
+      let source = null;
+      try {
+        source = await wmeSDK.DataModel.PermanentHazards.getById({ hazardId: hazardId });
+      } catch (e) { source = null; }
+      if (!source) {
+        warnUser('Could not read the selected hazard.');
+        return false;
+      }
+      if (source.type !== 'SPEED_BUMP') {
+        warnUser('The selection is a <b>' + source.type + '</b>, not a speed bump.');
+        return false;
+      }
+
+      const coords = source.geometry && source.geometry.coordinates;
+      if (!Array.isArray(coords) || coords.length < 2) {
+        warnUser('The speed bump has no readable location.');
+        return false;
+      }
+      const lon = Number(coords[0]);
+      const lat = Number(coords[1]);
+      Logger.info('[Speed Bump] source id=' + source.id + ' segment=' + source.segmentId +
+        ' direction=' + (source.direction || '?') + ' at ' + lat + ',' + lon);
+
+      // Baseline for the unsaved-edit accounting below (SDK: Editing.getUnsavedChangesCount).
+      const editsBefore = await _unsavedChanges();
+
+      // --- Tier 1: Future official WME SDK write APIs ---
+      let created = null;
+      let deleted = false;
+      const sdkResult = await _tryReplaceViaFutureSdk(source, 'RAISED_CROSSWALK');
+      if (sdkResult.handled) {
+        created = sdkResult.created;
+        deleted = !!sdkResult.deleted;
+      }
+
+      // --- Tier 2: Legacy W.model.actionManager.add (AddPermanentHazard + Delete) ---
+      if (!created) {
+        const legacyResult = await _tryReplaceViaLegacyAction(source, editsBefore);
+        if (legacyResult.handled) {
+          created = legacyResult.created;
+          deleted = !!legacyResult.deleted;
+        }
+      }
+
+      // --- Tier 3: DOM draw-tool + delete fallback ---
+      if (!created) {
+        Logger.info('[Speed Bump] falling back to WME draw-tool UI flow');
+
+        // Snapshot every hazard id, so the replacement can be told apart afterwards even
+        // when other speed bumps/crossings sit nearby.
+        const existingIds = new Set();
+        try {
+          const all = (await wmeSDK.DataModel.PermanentHazards.getAll()) || [];
+          all.forEach(function (h) { if (h && h.id !== undefined) existingIds.add(Number(h.id)); });
+        } catch (e) { /* coordinates alone still identify the new hazard */ }
+
+        if (!_armHazardTool('raised-crosswalk')) {
+          warnUser('Could not open the raised-crosswalk tool.');
+          return false;
+        }
+
+        info('Placing <b>raised crossing</b> at the speed bump…');
+        const autoPlaced = await _clickMapAtLonLat(lon, lat);
+        created = autoPlaced
+          ? await _waitForNewHazard('RAISED_CROSSWALK', existingIds, lon, lat, _SB_PLACE_TOLERANCE_M, 3000)
+          : null;
+        if (!created) {
+          Logger.info('[Speed Bump] no hazard after the canvas click — retrying on the element under the cursor');
+          const retried = await _clickMapAtLonLat(lon, lat, { useElementFromPoint: true });
+          if (retried) {
+            created = await _waitForNewHazard('RAISED_CROSSWALK', existingIds, lon, lat, _SB_PLACE_TOLERANCE_M, 2500);
+          }
+        }
+        if (!created) {
+          info('Click the map on the same spot to place the raised crossing.', 8000);
+          created = await _waitForNewHazard('RAISED_CROSSWALK', existingIds, lon, lat, _SB_PLACE_TOLERANCE_M, 20000);
+        }
+        if (!created) {
+          warnUser('No raised crossing appeared — the speed bump was left untouched.');
+          return false;
+        }
+        Logger.info('[Speed Bump] created crossing id=' + created.id + ' at ' +
+          JSON.stringify(created.geometry && created.geometry.coordinates));
+
+        const editsAfterCreate = await _unsavedChanges();
+        if (editsBefore !== null && editsAfterCreate !== null && editsAfterCreate <= editsBefore) {
+          Logger.warn('[Speed Bump] crossing ' + created.id + ' exists in the data model but the unsaved' +
+            ' edit count did not grow' + _describeEditState(editsBefore, editsAfterCreate) +
+            ' — it may not be staged for saving.');
+        } else {
+          Logger.info('[Speed Bump] placement staged for saving' +
+            _describeEditState(editsBefore, editsAfterCreate));
+        }
+
+        if (source.direction && created.direction !== source.direction) {
+          await _setHazardDirection(source.direction, created.id);
+          try {
+            created = (await wmeSDK.DataModel.PermanentHazards.getById({ hazardId: Number(created.id) })) || created;
+          } catch (e) { /* keep the copy we already have */ }
+          if (created.direction !== source.direction) {
+            Logger.warn('[Speed Bump] direction is ' + created.direction + ', expected ' + source.direction +
+              ' — set it in the editor.');
+          }
+        }
+
+        Logger.info('[Speed Bump] enabling the raised-crosswalk layer before deleting the source');
+        await ensureHazardLayersEnabled(_hazardLayerMap['raised-crosswalk']);
+
+        Logger.info('[Speed Bump] removing source speed bump ' + hazardId + '…');
+        deleted = await _deleteHazard(hazardId, Number(created.id));
+      }
+
+      if (!deleted) {
+        Logger.warn('[Speed Bump] crossing ' + created.id + ' created, but speed bump ' + hazardId +
+          ' is still there — remove it manually' +
+          _describeEditState(editsBefore, await _unsavedChanges()) + '.');
+        info('Raised crossing created — the old speed bump still needs deleting.', 6000);
+        return true;
+      }
+
+      // Leave the replacement selected so it can be reviewed before saving.
+      try {
+        await wmeSDK.Editing.setSelection({ selection: { objectType: 'permanentHazard', ids: [Number(created.id)] } });
+      } catch (e) { Logger.warn('[Speed Bump] could not select the new crossing:', e); }
+
+      Logger.info('[Speed Bump] speed bump ' + hazardId + ' replaced by raised crossing ' + created.id +
+        ' (direction ' + (created.direction || '?') + ')');
+      try {
+        WazeToastr.Alerts.success('POI Shortcut',
+          '<b>Speed bump</b> replaced with a <b>raised crossing</b>' +
+          (created.direction && created.direction !== 'BOTH' ? ' (direction ' + created.direction + ')' : ''),
+          false, false, 3000);
+      } catch (e) { Logger.warn('WazeToastr.Alerts.success failed:', e); }
+
+      // Report the pre-save state so the count can be checked against WME's Save button.
+      const editsNow = await _unsavedChanges();
+      Logger.info('[Speed Bump] done — ' +
+        (editsNow === null ? 'unsaved edit count unavailable'
+          : editsNow + ' unsaved edit' + (editsNow === 1 ? '' : 's') + ' waiting for Save') +
+        _describeEditState(editsBefore, editsNow));
+      if (editsNow !== null) {
+        info('Raised crossing in place — <b>' + editsNow + '</b> unsaved edit' +
+          (editsNow === 1 ? '' : 's') + ' to review before saving.', 4000);
+      }
+      return true;
+    } catch (err) {
+      Logger.error('[Speed Bump] conversion failed:', err);
+      try {
+        WazeToastr.Alerts.error('POI Shortcut', 'Speed bump conversion failed: ' + err.message, false, false, 4000);
+      } catch (e) { Logger.warn('WazeToastr.Alerts.error failed:', e); }
+      return false;
+    }
+  }
+
   /**
    * Creates an area map comment from a GeoJSON Polygon geometry.
    * The comment is added to the WME data model but NOT saved — the user reviews
@@ -3037,6 +4339,7 @@
     // Utility shortcuts
     { id: 'WMEPOI_convert-other-to-residential', description: 'Convert OTHER to Residential (Copy Name to House Number)', settingsKey: 'ConvertOtherShortcut', callback: safeAsync(function () { return convertOtherToResidential(wmeSDK); }) },
     { id: 'WMEPOI_toggle-gle', description: 'Toggle Google Link Enhancer', settingsKey: 'ToggleGLEShortcut', callback: toggleGleFromShortcut },
+    { id: 'WMEPOI_speedbump-to-crosswalk', description: 'Replace Speed Bump with Raised Crossing', settingsKey: 'SpeedBumpToCrosswalkShortcut', callback: safeAsync(replaceSpeedBumpWithRaisedCrosswalk) },
   ];
 
   function setupShortcuts(wmeSDK) {
@@ -3568,6 +4871,7 @@
     // only persists keys listed in this object — so their assigned keys were dropped on
     // every reload. Same for the GLE toggle added below.
     MapCommentAreaShortcut: null, MapCommentAreaLineShortcut: null, ToggleGLEShortcut: null,
+    SpeedBumpToCrosswalkShortcut: null,
   };
 
   function loadShortcutSettings(firstCall) {
