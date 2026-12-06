@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            WME POI Shortcuts Beta
 // @namespace       https://greasyfork.org/users/1087400
-// @version         2026.12.06.002
+// @version         2026.12.06.004
 // @description     Various UI changes to make editing faster and easier.
 // @author          kid4rm90s & copilot
 // @include         /^https:\/\/(www|beta)\.waze\.com\/(?!user\/)(.{2,6}\/)?editor\/?.*$/
@@ -19,12 +19,10 @@
 // @require         https://cdn.jsdelivr.net/npm/@turf/turf@7/turf.min.js
 // @require         https://greasyfork.org/scripts/560385/code/WazeToastr.js
 // @require         https://cdn.jsdelivr.net/gh/TheEditorX/wme-sdk-plus@0b212bcaddf3e7983b28b220d120e0dd687a74d1/wme-sdk-plus.js
-// @exclude         https://greasyfork.org/scripts/523706/code/Link%20Enhancer.js
-// @exclude file:///E:/My%20Drive/Waze_Map_editor/Tampermonkey/Github_local/Google-Link-Enhancer%20(kid4rm90s%20fork)/Google%20Link%20Enhancer%20(kid4rm90s%20fork).js
-// @require         https://raw.githubusercontent.com/kid4rm90s/Google-Link-Enhancer-kid4rm90s-fork-/master/Google%20Link%20Enhancer%20(kid4rm90s%20fork).js
-// @connect raw.githubusercontent.com
-// @downloadURL https://raw.githubusercontent.com/kid4rm90s/WME-POI-Shortcuts/LegacyShortcuts/WME-POI-Shortcuts-Beta.user.js
-// @updateURL https://raw.githubusercontent.com/kid4rm90s/WME-POI-Shortcuts/LegacyShortcuts/WME-POI-Shortcuts-Beta.user.js
+// @require         https://greasyfork.org/scripts/523706/code/Google%20Link%20Enhancer%20%28kid4rm90s%20fork%29.js
+// @connect         raw.githubusercontent.com
+// @downloadURL     https://raw.githubusercontent.com/kid4rm90s/WME-POI-Shortcuts/LegacyShortcuts/WME-POI-Shortcuts-Beta.user.js
+// @updateURL       https://raw.githubusercontent.com/kid4rm90s/WME-POI-Shortcuts/LegacyShortcuts/WME-POI-Shortcuts-Beta.user.js
 
 // ==/UserScript==
 
@@ -1351,6 +1349,9 @@
       '.wme-poi-box-row { display: flex; align-items: center; gap: 6px; }',
       '.wme-poi-box-row + .wme-poi-box-row { margin-top: 5px; }',
       '.wme-poi-box-row > .wme-poi-sub-label:first-child { min-width: 74px; }',
+      '.wme-poi-mini-btn { flex: none; padding: 2px 6px; border: 1px solid var(--hairline, #dadce0); border-radius: 4px; background: var(--background_default, #fff); color: var(--content_p1, #202124); font-size: 10px; line-height: 1.4; cursor: pointer; }',
+      '.wme-poi-mini-btn:hover:not(:disabled) { background: var(--surface_variant, #eef2f6); }',
+      '.wme-poi-mini-btn:disabled { opacity: 0.5; cursor: not-allowed; }',
       '.wme-poi-link { font-size: 10px; color: var(--primary, #0073e6); text-decoration: underline; }',
       '.wme-poi-help { margin-top: 8px; font-size: 10px; font-style: italic; color: var(--content_p2, #5f6368); }',
     ].join('\n');
@@ -1409,6 +1410,18 @@
         <span class="wme-poi-sub-label">Line width:</span>
         <input type="number" id="_inputSchoolZoneWidth" value="${schoolZoneWidth}" min="1" max="200" style="width:50px;" />
         <span class="wme-poi-sub-label">m</span>
+      </div>
+      <div class="wme-poi-box-row">
+        <span class="wme-poi-sub-label">Schedule:</span>
+        <select id="_selSchoolZoneSchedule" style="flex:1; min-width:0;" title="Pick a country schedule from WME">
+          <option value="">-- None --</option>
+        </select>
+        <button type="button" id="_btnRefreshSchoolZoneSchedules" class="wme-poi-mini-btn" title="Fetch schedules for the current country from WME">↻</button>
+      </div>
+      <div class="wme-poi-box-row">
+        <span class="wme-poi-sub-label">Schedule ID:</span>
+        <input type="text" id="_inputSchoolZoneScheduleId" value="${schoolZoneScheduleResolvedId || ''}" placeholder="Paste GUID or click From Sel" style="flex:1; min-width:0; font-size:10px;" />
+        <button type="button" id="_btnReadSelectedSchoolZoneSchedule" class="wme-poi-mini-btn" title="Copy schedule ID from the currently selected school zone">From Sel</button>
       </div>
     </div>
     <div class="wme-poi-box">
@@ -2093,6 +2106,92 @@
       Logger.warn('[SchoolZone Schedule] could not save schedule choice:', e);
     }
     _sczLog('pick', 'saved "' + name + '" (' + id + ') for country ' + (countryId || '?'));
+    _sczRefreshUi();
+  }
+
+  /**
+   * Sync the School Zone schedule UI in both the Script Tab and any open
+   * `#poi-scz-panel` card inside the School Zone editor.
+   */
+  function _sczRefreshUi() {
+    const chosenId = schoolZoneScheduleResolvedId || '';
+    const chosenLabel = schoolZoneScheduleItemId || (chosenId ? chosenId.slice(0, 8) + '…' : '');
+
+    const inputEl = document.getElementById('_inputSchoolZoneScheduleId');
+    if (inputEl && document.activeElement !== inputEl) {
+      inputEl.value = chosenId;
+    }
+
+    const selectEl = document.getElementById('_selSchoolZoneSchedule');
+    if (selectEl) {
+      const hasOption = Array.from(selectEl.options).some(function (o) { return o.value === chosenId; });
+      if (chosenId && !hasOption) {
+        const opt = document.createElement('option');
+        opt.value = chosenId;
+        opt.textContent = chosenLabel || chosenId;
+        selectEl.appendChild(opt);
+      }
+      selectEl.value = chosenId;
+    }
+
+    const panel = document.getElementById('poi-scz-panel');
+    if (panel) {
+      const el = panel.querySelector('#poi-scz-current');
+      if (el) {
+        el.innerHTML = chosenId
+          ? '<span class="poi-scz-dot"></span>Using <b>' + chosenLabel + '</b>'
+          : '<span class="poi-scz-dot poi-scz-dot-empty"></span>Set schedule in POI Shortcuts tab';
+        el.classList.toggle('poi-scz-current-unset', !chosenId);
+      }
+      const applyBtn = panel.querySelector('#poi-scz-apply');
+      if (applyBtn) applyBtn.disabled = !chosenId;
+    }
+  }
+
+  /**
+   * Populate the Script Tab's School Zone Schedule dropdown from WME's Schedules API.
+   * @param {boolean} [showToast] - Show a status toast when triggered manually.
+   */
+  async function _sczPopulateScriptTabSchedules(showToast) {
+    const selectEl = document.getElementById('_selSchoolZoneSchedule');
+    const refreshBtn = document.getElementById('_btnRefreshSchoolZoneSchedules');
+    if (!selectEl) return;
+
+    if (refreshBtn) refreshBtn.disabled = true;
+    try {
+      const list = await _sczFetchSchedules('');
+      const prevValue = schoolZoneScheduleResolvedId || '';
+
+      selectEl.innerHTML = '<option value="">-- None --</option>';
+      if (Array.isArray(list) && list.length > 0) {
+        list.forEach(function (s) {
+          const opt = document.createElement('option');
+          opt.value = s.id;
+          opt.dataset.name = s.name;
+          opt.textContent = s.name + (s.usageCount ? ' (' + s.usageCount + 'x)' : '');
+          selectEl.appendChild(opt);
+        });
+        if (showToast) {
+          _sczToast('Loaded ' + list.length + ' schedule(s) for this country.');
+        }
+      } else if (showToast) {
+        _sczToast('No country schedules returned by WME. Use "From Sel" or paste a GUID.', true);
+      }
+
+      if (prevValue && !Array.from(selectEl.options).some(function (o) { return o.value === prevValue; })) {
+        const customOpt = document.createElement('option');
+        customOpt.value = prevValue;
+        customOpt.dataset.name = schoolZoneScheduleItemId || '';
+        customOpt.textContent = schoolZoneScheduleItemId
+          ? schoolZoneScheduleItemId + ' (saved)'
+          : prevValue.slice(0, 8) + '… (custom ID)';
+        selectEl.appendChild(customOpt);
+      }
+      selectEl.value = prevValue;
+      _sczRefreshUi();
+    } finally {
+      if (refreshBtn) refreshBtn.disabled = false;
+    }
   }
 
   /**
@@ -2232,17 +2331,73 @@
       _sczLog('start', 'hazard ' + schoolZoneId + ' is not a readable school zone, skipping', false);
       return false;
     }
-    // Already scheduled? WME gives each zone its OWN copy with its own id, so a
-    // zone's scheduleId can never equal the template id we pick. Any existing
-    // scheduleId therefore means "already done" — re-applying would drop the copy
-    // and rebuild it, so leave it alone.
-    if (existingZone.scheduleId !== null && existingZone.scheduleId !== undefined && String(existingZone.scheduleId) !== '') {
-      _sczLog('start', 'zone ' + schoolZoneId + ' already has a schedule, skipping');
+    // Already scheduled with the exact same scheduleId? Skip cleanly.
+    const currentScheduleId = existingZone.scheduleId !== null && existingZone.scheduleId !== undefined
+      ? String(existingZone.scheduleId)
+      : '';
+    if (currentScheduleId && currentScheduleId === schoolZoneScheduleResolvedId) {
+      _sczLog('start', 'zone ' + schoolZoneId + ' already has schedule ' + currentScheduleId + ', skipping');
+      _sczToast('This school zone already has the selected schedule.');
+      return true;
+    }
+
+    _sczLog('start', 'applying schedule ' + (schoolZoneScheduleItemId ? '"' + schoolZoneScheduleItemId + '" ' : '') +
+      '(' + schoolZoneScheduleResolvedId + ') to zone ' + schoolZoneId);
+
+    // --- Tier 1 (future): Official WME SDK write API ---
+    try {
+      const ph = wmeSDK && wmeSDK.DataModel && wmeSDK.DataModel.PermanentHazards;
+      if (ph && typeof ph.updateSchoolZone === 'function') {
+        await ph.updateSchoolZone({
+          schoolZoneId: Number(schoolZoneId),
+          scheduleId: schoolZoneScheduleResolvedId,
+        });
+        const confirmed = await _sczGetSchoolZone(schoolZoneId);
+        if (confirmed && String(confirmed.scheduleId) === schoolZoneScheduleResolvedId) {
+          _sczLog('verify', 'applied schedule via official WME SDK: ' + schoolZoneScheduleResolvedId);
+          _sczToast('School schedule applied.');
+          return true;
+        }
+      }
+    } catch (sdkErr) {
+      _sczLog('sdk', 'official SDK updateSchoolZone failed, trying legacy UpdateObject: ' + sdkErr.message, false);
+    }
+
+    // --- Tier 2 (current primary): Legacy W.model.actionManager.add(UpdateObject) ---
+    // Verified on live WME: PermanentHazard.attributes.scheduleId accepts a GUID directly
+    // via UpdateObject and saves cleanly with zero modal/DOM churn.
+    try {
+      const Wobj = _getLegacyW();
+      const UpdateObject = _tryLegacyRequire('Waze/Action/UpdateObject');
+      const am = Wobj && Wobj.model && Wobj.model.actionManager;
+      const repo = Wobj && Wobj.model && Wobj.model.permanentHazards;
+      const legacyZone = repo && typeof repo.getObjectById === 'function'
+        ? repo.getObjectById(Number(schoolZoneId))
+        : null;
+
+      if (UpdateObject && am && typeof am.add === 'function' && legacyZone) {
+        am.add(new UpdateObject(legacyZone, { scheduleId: schoolZoneScheduleResolvedId }));
+        const confirmed = await _sczGetSchoolZone(schoolZoneId);
+        if (confirmed && String(confirmed.scheduleId) === schoolZoneScheduleResolvedId) {
+          _sczLog('verify', 'applied schedule via legacy UpdateObject: ' + schoolZoneScheduleResolvedId);
+          _sczToast('School schedule applied' +
+            (schoolZoneScheduleItemId ? ': <b>' + schoolZoneScheduleItemId + '</b>' : '.'));
+          return true;
+        }
+        _sczLog('legacy', 'UpdateObject ran but SDK did not confirm scheduleId — falling back to UI dialog', false);
+      }
+    } catch (legacyErr) {
+      _sczLog('legacy', 'UpdateObject failed, falling back to UI dialog: ' + legacyErr.message, false);
+    }
+
+    // --- Tier 3 (fallback): Native shadow-DOM schedule dialog ---
+    // The native dialog cannot replace an existing schedule without deleting it first.
+    if (currentScheduleId) {
+      _sczLog('start', 'zone ' + schoolZoneId + ' already has a schedule, skipping UI dialog fallback');
       _sczToast('This school zone already has a schedule. Delete it first to replace it.', true);
       return true;
     }
 
-    _sczLog('start', 'applying schedule ' + (schoolZoneScheduleItemId ? '"' + schoolZoneScheduleItemId + '"' : '(resolved id)') + ' to zone ' + schoolZoneId);
     _sczToast('Applying saved schedule…');
 
     try {
@@ -2480,7 +2635,6 @@
         '<div class="poi-scz-card-title">POI Shortcuts — schedule</div>' +
         '<div id="poi-scz-current" class="poi-scz-current"></div>' +
         '<div class="poi-scz-btn-row">' +
-          '<button type="button" id="poi-scz-choose" class="poi-scz-btn poi-scz-btn-neutral">Choose…</button>' +
           '<button type="button" id="poi-scz-apply" class="poi-scz-btn poi-scz-btn-primary">Apply</button>' +
         '</div>' +
       '</div>';
@@ -2490,25 +2644,7 @@
     // empty-state and the schedule card.
     host.insertBefore(panel, banner.nextSibling);
 
-    function refreshCurrent() {
-      const el = panel.querySelector('#poi-scz-current');
-      if (!el) return;
-      const chosen = schoolZoneScheduleResolvedId && schoolZoneScheduleItemId;
-      el.innerHTML = chosen
-        ? '<span class="poi-scz-dot"></span>Using <b>' + schoolZoneScheduleItemId + '</b>'
-        : '<span class="poi-scz-dot poi-scz-dot-empty"></span>No schedule chosen yet';
-      el.classList.toggle('poi-scz-current-unset', !chosen);
-      // Nothing to apply until a schedule is chosen, so say so on the control itself.
-      const applyBtn = panel.querySelector('#poi-scz-apply');
-      if (applyBtn) applyBtn.disabled = !chosen;
-    }
-
-    refreshCurrent(); // render the chosen/unset state on first paint
-
-    panel.querySelector('#poi-scz-choose').addEventListener('click', async function () {
-      // force = true: "Choose…" must always re-ask, even if one is already saved.
-      if (await _sczChooseSchedule(true)) refreshCurrent();
-    });
+    _sczRefreshUi(); // render the chosen/unset state on first paint
 
     const panelHazardId = hazardId !== undefined && hazardId !== null && hazardId !== ''
       ? hazardId
@@ -7295,6 +7431,69 @@ Text: "${text}"`;
               Logger.warn('Invalid school zone width. Must be between 1 and 200.');
             }
           });
+        }
+
+        // School Zone Schedule controls inside the Script Tab's School Zone box
+        const selSchoolZoneSchedule = document.getElementById('_selSchoolZoneSchedule');
+        const btnRefreshSchoolZoneSchedules = document.getElementById('_btnRefreshSchoolZoneSchedules');
+        const inputSchoolZoneScheduleId = document.getElementById('_inputSchoolZoneScheduleId');
+        const btnReadSelectedSchoolZoneSchedule = document.getElementById('_btnReadSelectedSchoolZoneSchedule');
+
+        if (selSchoolZoneSchedule) {
+          selSchoolZoneSchedule.addEventListener('change', safeAsync(async function () {
+            const id = this.value || '';
+            const opt = this.options[this.selectedIndex];
+            const name = (opt && opt.dataset && opt.dataset.name) || (id ? (opt ? opt.textContent : '') : '');
+            const countryId = await _sczCountryId();
+            _sczSaveChoice(id, name, id ? countryId : '');
+          }));
+          // Populate country schedules in the background once the tab mounts
+          setTimeout(safeAsync(function () { return _sczPopulateScriptTabSchedules(false); }), 800);
+        }
+
+        if (btnRefreshSchoolZoneSchedules) {
+          btnRefreshSchoolZoneSchedules.addEventListener('click', safeAsync(function () {
+            return _sczPopulateScriptTabSchedules(true);
+          }));
+        }
+
+        if (inputSchoolZoneScheduleId) {
+          inputSchoolZoneScheduleId.value = schoolZoneScheduleResolvedId || '';
+          inputSchoolZoneScheduleId.addEventListener('change', safeAsync(async function () {
+            const id = (this.value || '').trim();
+            const countryId = await _sczCountryId();
+            // Keep existing friendly name if the dropdown has this ID, otherwise use blank name
+            let name = '';
+            if (selSchoolZoneSchedule && id) {
+              const match = Array.from(selSchoolZoneSchedule.options).find(function (o) { return o.value === id; });
+              if (match) name = (match.dataset && match.dataset.name) || match.textContent || '';
+            }
+            _sczSaveChoice(id, name, id ? countryId : '');
+          }));
+        }
+
+        if (btnReadSelectedSchoolZoneSchedule) {
+          btnReadSelectedSchoolZoneSchedule.addEventListener('click', safeAsync(async function () {
+            const sel = await wmeSDK.Editing.getSelection();
+            if (!sel || sel.objectType !== 'permanentHazard' || !sel.ids || sel.ids.length !== 1) {
+              _sczToast('Select a single scheduled school zone on the map first.', true);
+              return;
+            }
+            const zone = await _sczGetSchoolZone(sel.ids[0]);
+            if (!zone) {
+              _sczToast('The selected hazard is not a school zone.', true);
+              return;
+            }
+            const schedId = zone.scheduleId !== null && zone.scheduleId !== undefined ? String(zone.scheduleId).trim() : '';
+            if (!schedId) {
+              _sczToast('The selected school zone has no schedule ID.', true);
+              return;
+            }
+            const countryId = await _sczCountryId();
+            const label = zone.name ? zone.name + ' schedule' : schedId.slice(0, 8) + '…';
+            _sczSaveChoice(schedId, label, countryId);
+            _sczToast('Saved schedule ID from selected school zone: <b>' + schedId + '</b>');
+          }));
         }
 
         // Add event listener for Map Comment Width input
