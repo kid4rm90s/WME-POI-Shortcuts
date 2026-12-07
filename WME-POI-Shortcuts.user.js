@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            WME POI Shortcuts
 // @namespace       https://greasyfork.org/users/1087400
-// @version         2026.12.07.003
+// @version         2026.12.07.004
 // @description     Various UI changes to make editing faster and easier.
 // @author          kid4rm90s & copilot
 // @include         /^https:\/\/(www|beta)\.waze\.com\/(?!user\/)(.{2,6}\/)?editor\/?.*$/
@@ -20,6 +20,8 @@
 // @require         https://greasyfork.org/scripts/560385/code/WazeToastr.js
 // @require         https://cdn.jsdelivr.net/gh/TheEditorX/wme-sdk-plus@0b212bcaddf3e7983b28b220d120e0dd687a74d1/wme-sdk-plus.js
 // @require         https://greasyfork.org/scripts/523706/code/Google%20Link%20Enhancer%20%28kid4rm90s%20fork%29.js
+// @downloadURL     https://update.greasyfork.org/scripts/545278/WME%20POI%20Shortcuts.user.js
+// @updateURL       https://update.greasyfork.org/scripts/545278/WME%20POI%20Shortcuts.meta.js
 // ==/UserScript==
 
 /* commit hash for version 1.4.1 : 0b212bcaddf3e7983b28b220d120e0dd687a74d1 ; added on 2026.7.31*/
@@ -3056,6 +3058,76 @@
   }
 
   /**
+   * Locate the currently mounted permanent-hazard feature editor in both WME Beta
+   * (which exposes `data-testid="permanent-hazard-feature-editor"`) and WME Production
+   * (which strips all `data-testid` attributes and renders `<div class="sidebarColumn--*">`
+   * directly with `wz-section-header`, `form.attributes-form`, and `direction-editor--*`).
+   *
+   * @param {number|string} [hazardId] Optional hazard ID to match against `wz-section-header[subtitle]`.
+   * @returns {Element|null}
+   */
+  function _findPermanentHazardEditor(hazardId) {
+    const byTestId = document.querySelector('[data-testid="permanent-hazard-feature-editor"], .permanent-hazard-feature-editor');
+    if (byTestId) return byTestId;
+
+    const columns = document.querySelectorAll('div[class*="sidebarColumn"]');
+    const idToken = hazardId !== undefined && hazardId !== null && hazardId !== ''
+      ? String(hazardId)
+      : null;
+    const idRegex = idToken
+      ? new RegExp('(?:^|\\D)' + idToken.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?:$|\\D)')
+      : null;
+
+    // First pass: match the exact hazard ID in `wz-section-header[subtitle]` (e.g. "ID: 1213486")
+    // so we never attach to a stale editor while WME is switching selections.
+    if (idRegex) {
+      for (let i = 0; i < columns.length; i++) {
+        const col = columns[i];
+        if (!col.querySelector('form.attributes-form')) continue;
+        const header = col.querySelector('wz-section-header[subtitle]');
+        if (header && idRegex.test(header.getAttribute('subtitle') || '')) {
+          return col;
+        }
+      }
+    }
+
+    // Second pass: unsaved hazards or missing/localized subtitle — match a sidebar column
+    // that has both `form.attributes-form` and the hazard direction editor, skipping any
+    // column whose subtitle explicitly advertises a different numeric ID.
+    for (let i = 0; i < columns.length; i++) {
+      const col = columns[i];
+      const form = col.querySelector('form.attributes-form');
+      if (!form) continue;
+      if (idRegex) {
+        const header = col.querySelector('wz-section-header[subtitle]');
+        const sub = header ? (header.getAttribute('subtitle') || '') : '';
+        if (/\d/.test(sub) && !idRegex.test(sub)) continue;
+      }
+      if (form.querySelector('[data-testid="direction-editor"], [class*="direction-editor"]')) {
+        return col;
+      }
+    }
+
+    // Last resort if WME renames `sidebarColumn--*`: locate `form.attributes-form` via
+    // its direction-editor child.
+    const dirEditor = document.querySelector('[data-testid="direction-editor"], [class*="direction-editor"]');
+    if (dirEditor) {
+      const form = dirEditor.closest('form.attributes-form');
+      if (form) {
+        const container = form.closest('div[class*="sidebarColumn"]') || form.parentElement || form;
+        if (idRegex) {
+          const header = container.querySelector('wz-section-header[subtitle]');
+          const sub = header ? (header.getAttribute('subtitle') || '') : '';
+          if (/\d/.test(sub) && !idRegex.test(sub)) return null;
+        }
+        return container;
+      }
+    }
+
+    return null;
+  }
+
+  /**
    * Describe what the currently open hazard editor renders, for diagnosing a WME DOM
    * change. The SDK exposes no hazard write path, so the type control in this panel is the
    * only way to convert a hazard in place — when it moves, this dump is what locates it
@@ -3065,7 +3137,7 @@
   function _describeHazardEditor() {
     // Hazards render in their own sidebar panel, which is NOT #edit-panel (that one is for
     // venues/segments) — looking only in #edit-panel is why every field read "(none)".
-    const panel = document.querySelector('.permanent-hazard-feature-editor') ||
+    const panel = _findPermanentHazardEditor() ||
       document.getElementById('edit-panel') || document.body;
     const visible = (el) => !!el.getClientRects().length;
     // WME's editor lives inside web components, so query through open shadow roots.
@@ -3162,9 +3234,15 @@
     }
 
     // The editor mounts right after the hazard is created; give it a moment.
+    // Beta tags the wrapper with `data-testid="direction-editor"`; Production strips
+    // `data-testid` and leaves the CSS-module class `direction-editor--*`.
     let editor = null;
     for (let attempt = 0; attempt < 10 && !editor; attempt++) {
-      editor = _sczDeepQuery('[data-testid="direction-editor"]');
+      editor = _sczDeepQuery('[data-testid="direction-editor"], [class*="direction-editor"]');
+      if (!editor) {
+        const hazardEditor = _findPermanentHazardEditor(hazardId);
+        if (hazardEditor) editor = _sczDeepQuery('wz-chip-select', hazardEditor);
+      }
       if (!editor) await new Promise(function (resolve) { setTimeout(resolve, 150); });
     }
     if (!editor) {
@@ -3325,7 +3403,7 @@
    */
   function _findHazardDeleteControl() {
     const roots = [];
-    const hazardEditor = document.querySelector('.permanent-hazard-feature-editor');
+    const hazardEditor = _findPermanentHazardEditor();
     if (hazardEditor) roots.push(hazardEditor);
     const sidebar = document.getElementById('sidebarContent') || document.getElementById('sidebar');
     if (sidebar) roots.push(sidebar);
@@ -4173,7 +4251,7 @@
       return true;
     }
 
-    const editor = document.querySelector('[data-testid="permanent-hazard-feature-editor"]');
+    const editor = _findPermanentHazardEditor(hazardId);
     if (!editor) return false;
     const form = editor.querySelector('form.attributes-form');
     if (!form) return false;
