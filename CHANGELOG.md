@@ -2,6 +2,23 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2026.12.07.003] - 2026-12-07
+
+### Added
+- **Replace Multiple Lanes Merging with Lane Ending** (`WMEPOI_merge-to-lane-ending` / `MergeToLaneEndingShortcut`):
+  - Generalized the 3-tier replacement engine into `replacePermanentHazard(config)` (Tier 1 future SDK → Tier 2 `W.model.actionManager.add` with `AddPermanentHazard` + `Delete` / `MultiAction` → Tier 3 UI fallback).
+  - Added `_resolveReplacementDirection()` to respect `LANE_ENDING`'s one-way-only constraint (`FWD` / `REV`, no `BOTH`): preserves `FWD`/`REV`, checks the host segment via `wmeSDK.DataModel.Segments.getById()` when the source is `BOTH`, and defaults to `FWD` with a toast reminder on two-way segments.
+  - Added a pre-conversion `WazeToastr.Alerts.confirm` dialog (`Convert` / `Cancel`, with `window.confirm` fallback) reminding the editor to select the ending lane side (**Left** or **Right**) and verify direction after conversion.
+  - Confirmed live WME numeric types: `DANGEROUS_MERGE = 7`, `LANE_ENDING = 14`.
+- **Permanent Hazard Editor "Convert to …" Button Panel** (`injectHazardConvertPanel` / `#poi-hazard-convert-panel`):
+  - Injects a theme-aware button card inside `[data-testid="permanent-hazard-feature-editor"] form.attributes-form` (above `ul.additional-attributes`) for supported conversions (`SPEED_BUMP` → *Convert to Raised Crossing*, `DANGEROUS_MERGE` → *Convert to Lane Ending*), wired to the same shortcut actions and showing the bound key in the tooltip.
+- **School Zone Schedule Selection in Script Tab & Instant Apply**:
+  - Moved School Zone schedule selection into the Script Tab's **School Zone** box: country schedule dropdown (`_selSchoolZoneSchedule`) with refresh (`↻`), editable Schedule ID GUID input (`_inputSchoolZoneScheduleId`), and **From Sel** button (`_btnReadSelectedSchoolZoneSchedule`) to read `scheduleId` from a selected school zone via `wmeSDK.DataModel.PermanentHazards.getById()`.
+  - Simplified the injected `#poi-scz-panel` card in the School Zone editor to show the active schedule and an **Apply** button synced via `_sczRefreshUi()`.
+  - Upgraded `applySchoolZoneSchedule()` to apply `scheduleId` directly via `W.model.actionManager.add(new UpdateObject(legacyZone, { scheduleId }))` (with future official SDK check first and the shadow-DOM dialog kept as fallback).
+
+---
+
 ## [2026.12.06.002] - 2026-12-06
 
 ### Added
