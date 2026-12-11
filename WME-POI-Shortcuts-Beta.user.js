@@ -8227,6 +8227,11 @@ Text: "${text}"`;
   Logger.info(`${scriptName} initialized.`);
 
   /******************************************Changelogs***********************************************************
+  2026.12.11.004
+    + Fixed <b>School Zone</b> creation in WME Beta (v2.385+) where the updated draw menu broke <code>wme-sdk-plus</code> initialization, and avoided the deprecated sync-mode SDK warning<br>
+    + Fixed <b>School Zone</b> schedule application to properly link community schedules by creating a zone-specific schedule before assigning it<br>
+    + Fixed the <b>POI Shortcuts — schedule</b> panel in the School Zone editor so it reliably appears in both WME Beta and Production and when switching between school zones<br>
+    + and other minor bug fixes and improvements.<br><br>
   2026.09.30.003
   - Adopted the Nepali GIS Layers palette, so both scripts look like one family.
     * Header is now the crimson gradient (#DC143C -> #7d0b22) with the version as plain
