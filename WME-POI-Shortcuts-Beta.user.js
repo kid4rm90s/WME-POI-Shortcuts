@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            WME POI Shortcuts Beta
 // @namespace       https://greasyfork.org/users/1087400
-// @version         2026.12.07.004
+// @version         2026.12.11.003
 // @description     Various UI changes to make editing faster and easier.
 // @author          kid4rm90s & copilot
 // @include         /^https:\/\/(www|beta)\.waze\.com\/(?!user\/)(.{2,6}\/)?editor\/?.*$/
@@ -35,10 +35,9 @@
 
   const updateMessage = `
       <strong>WHAT'S NEW :-</strong><br><br>
-      + New shortcut: <b>Replace Speed Bump with Raised Crossing</b> — replaces a selected speed bump at the exact coordinates, segment, and direction<br>
-      + New shortcut: <b>Replace Multiple Lanes Merging with Lane Ending</b> — converts a selected merge hazard with one-way direction handling and a pre-conversion reminder to pick the lane side (Left/Right)<br>
-      + New <b>Convert to …</b> button in the Permanent Hazard editor panel (Convert to Raised Crossing / Convert to Lane Ending), wired to the same shortcuts<br>
-      + School Zone schedule selection moved into the POI Shortcuts sidebar tab (country schedule dropdown, GUID input, and <b>From Sel</b>), and applying schedules now updates instantly without modal clicks<br>
+      + Fixed <b>School Zone</b> creation in WME Beta (v2.385+) where the updated draw menu broke <code>wme-sdk-plus</code> initialization, and avoided the deprecated sync-mode SDK warning<br>
+      + Fixed <b>School Zone</b> schedule application to properly link community schedules by creating a zone-specific schedule before assigning it<br>
+      + Fixed the <b>POI Shortcuts — schedule</b> panel in the School Zone editor so it reliably appears in both WME Beta and Production and when switching between school zones<br>
       + and other minor bug fixes and improvements.<br><br>
   `;
   const scriptName = GM_info.script.name;
@@ -1599,8 +1598,52 @@
   // adds a throwaway hazard and captures the PermanentHazard / AddPermanentHazard
   // constructors. It can therefore only succeed once the drawer menu is rendered, which is
   // why installation is deferred to first use and retried instead of running at startup.
-  const _SCZ_DRAW_MENU_ITEM = '#drawer wz-menu > wz-menu-sub-menu:nth-child(3) > wz-menu-item:nth-of-type(2)';
+  // In WME Beta (v2.385+), the draw menu moved/updated this item to carry
+  // data-testid="school-zone-button" under data-testid="zones-and-restrictions-button", so we
+  // match both the new data-testid selectors and the legacy prod selector.
+  const _SCZ_LEGACY_DRAW_MENU_SELECTOR = '#drawer wz-menu > wz-menu-sub-menu:nth-child(3) > wz-menu-item:nth-of-type(2)';
+  const _SCZ_DRAW_MENU_SELECTORS = [
+    '#drawer wz-menu-item[data-testid="school-zone-button"]',
+    'wz-menu-item[data-testid="school-zone-button"]',
+    '#drawer wz-menu-sub-menu[data-testid="zones-and-restrictions-button"] > wz-menu-item:nth-of-type(2)',
+    _SCZ_LEGACY_DRAW_MENU_SELECTOR,
+  ];
   let sdkPlusInstallPromise = null;
+
+  function _findSchoolZoneDrawMenuItem(queryFn) {
+    var qs = queryFn || document.querySelector;
+    for (var i = 0; i < _SCZ_DRAW_MENU_SELECTORS.length; i++) {
+      var el = qs.call(document, _SCZ_DRAW_MENU_SELECTORS[i]);
+      if (el) return el;
+    }
+    return null;
+  }
+
+  /**
+   * Temporarily shim document.querySelector so wme-sdk-plus's hardcoded legacy
+   * school-zone menu selector resolves against WME Beta's updated data-testid DOM
+   * while leaving production behavior unchanged.
+   */
+  async function _withSdkPlusDrawMenuShim(fn) {
+    var hadOwn = Object.prototype.hasOwnProperty.call(document, 'querySelector');
+    var origQuerySelector = document.querySelector;
+    document.querySelector = function (selector) {
+      var result = origQuerySelector.call(this, selector);
+      if (!result && selector === _SCZ_LEGACY_DRAW_MENU_SELECTOR) {
+        result = _findSchoolZoneDrawMenuItem(origQuerySelector);
+      }
+      return result;
+    };
+    try {
+      return await fn();
+    } finally {
+      if (hadOwn) {
+        document.querySelector = origQuerySelector;
+      } else {
+        delete document.querySelector;
+      }
+    }
+  }
 
   function _sleep(ms) {
     return new Promise(function (resolve) { setTimeout(resolve, ms); });
@@ -1621,36 +1664,43 @@
     sdkPlusInstallPromise = (async function () {
       // Give the drawer menu a chance to render before sdk-plus tries to click it.
       for (var wait = 0; wait < 20; wait++) {
-        if (document.querySelector(_SCZ_DRAW_MENU_ITEM)) break;
+        if (_findSchoolZoneDrawMenuItem()) break;
         await _sleep(300);
       }
-      if (!document.querySelector(_SCZ_DRAW_MENU_ITEM)) {
-        Logger.warn('School zone draw menu item not found (' + _SCZ_DRAW_MENU_ITEM + '); wme-sdk-plus may fail to initialize.');
+      if (!_findSchoolZoneDrawMenuItem()) {
+        Logger.warn('School zone draw menu item not found; wme-sdk-plus may fail to initialize.');
       }
 
-      var bases = [wmeSDK];
+      var tryInstall = async function (base) {
+        var patched = (await _withSdkPlusDrawMenuShim(function () {
+          return initWmeSdkPlus(base, { hooks: ['Events', 'DataModel.PermanentHazards'] });
+        })) || base;
+        if (typeof patched.DataModel?.PermanentHazards?.addSchoolZone === 'function') {
+          sdkPlusSDK = patched;
+          Logger.info('wme-sdk-plus installed: addSchoolZone available.');
+          return sdkPlusSDK;
+        }
+        Logger.warn('wme-sdk-plus ran but addSchoolZone is still missing.');
+        return null;
+      };
+
+      // Try the existing async wmeSDK first so we avoid creating a deprecated sync SDK unless needed.
+      try {
+        var installed = await tryInstall(wmeSDK);
+        if (installed) return installed;
+      } catch (e) {
+        Logger.warn('wme-sdk-plus install failed on async SDK, trying sync fallback:', e);
+      }
+
       try {
         var syncBase = getWmeSdk({ scriptId: 'wme-poi-sdkplus', scriptName: 'WME POI Shortcuts (sdk-plus)' });
         if (!syncBase.State.isInitialized()) {
           await syncBase.Events.once({ eventName: 'wme-initialized' });
         }
-        bases.push(syncBase);
+        var installedSync = await tryInstall(syncBase);
+        if (installedSync) return installedSync;
       } catch (e) {
-        Logger.warn('Could not create the synchronous sdk-plus instance:', e);
-      }
-
-      for (var a = 0; a < bases.length; a++) {
-        try {
-          var patched = (await initWmeSdkPlus(bases[a], { hooks: ['Events', 'DataModel.PermanentHazards'] })) || bases[a];
-          if (typeof patched.DataModel?.PermanentHazards?.addSchoolZone === 'function') {
-            sdkPlusSDK = patched;
-            Logger.info('wme-sdk-plus installed: addSchoolZone available.');
-            return sdkPlusSDK;
-          }
-          Logger.warn('wme-sdk-plus ran but addSchoolZone is still missing.');
-        } catch (e) {
-          Logger.warn('wme-sdk-plus install failed:', e);
-        }
+        Logger.warn('wme-sdk-plus install failed on sync fallback:', e);
       }
 
       sdkPlusInstallPromise = null; // allow another attempt later
@@ -1978,12 +2028,98 @@
   }
 
   /**
+   * Build the Descartes Schedules API endpoint URL for the active WME environment
+   * (supports NA `/Descartes/app`, ROW `/row-Descartes/app`, IL `/il-Descartes/app`,
+   * on both production and beta hosts).
+   */
+  function _sczDescartesSchedulesUrl() {
+    const Wobj = _getLegacyW();
+    const apiBase = (Wobj && Wobj.Config && typeof Wobj.Config.api_base === 'string' && Wobj.Config.api_base)
+      ? Wobj.Config.api_base.replace(/\/+$/, '')
+      : '/row-Descartes/app';
+    return 'https://' + location.host + apiBase + '/v1/Features/Schedules';
+  }
+
+  /**
+   * Create a new zone-specific PRIVATE schedule on Descartes that references a
+   * PUBLIC community schedule ID. WME requires school zones to point to a linked
+   * PRIVATE schedule (with a dynamically generated ID) rather than directly to
+   * the community template ID.
+   *
+   * @param {string} communityScheduleId - The PUBLIC community schedule GUID.
+   * @returns {Promise<string|null>} The generated PRIVATE schedule GUID, or null on failure.
+   */
+  async function _sczCreateLinkedPrivateSchedule(communityScheduleId) {
+    if (!communityScheduleId) return null;
+
+    let countryId = NaN;
+    try {
+      const top = await wmeSDK.DataModel.Countries.getTopCountry();
+      if (top && top.id !== undefined) countryId = Number(top.id);
+    } catch (e) { /* fallback below */ }
+    if (isNaN(countryId)) {
+      const Wobj = _getLegacyW();
+      const legacyTopId = Wobj && Wobj.model && typeof Wobj.model.getTopCountry === 'function'
+        ? Wobj.model.getTopCountry()?.attributes?.id
+        : undefined;
+      if (legacyTopId !== undefined) countryId = Number(legacyTopId);
+    }
+    if (isNaN(countryId) && schoolZoneScheduleCountryId) {
+      countryId = Number(schoolZoneScheduleCountryId);
+    }
+    if (isNaN(countryId)) {
+      _sczLog('api', 'cannot create linked PRIVATE schedule: countryId unavailable', false);
+      return null;
+    }
+
+    const csrfMatch = document.cookie.match(/(?:^|;\s*)_csrf_token=([^;]+)/);
+    const csrf = csrfMatch ? decodeURIComponent(csrfMatch[1]) : '';
+    const url = _sczDescartesSchedulesUrl();
+    const headers = { 'Content-Type': 'application/json' };
+    if (csrf) headers['X-CSRF-Token'] = csrf;
+
+    try {
+      const resp = await fetch(url, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: headers,
+        body: JSON.stringify({
+          type: 'PRIVATE',
+          countryId: countryId,
+          timeframes: [
+            {
+              name: null,
+              relationType: 'INCLUDE',
+              inline: null,
+              reference: { scheduleId: communityScheduleId },
+            },
+          ],
+        }),
+      });
+      const text = await resp.text();
+      if (!resp.ok) {
+        _sczLog('api', 'POST Schedules failed (HTTP ' + resp.status + '): ' + text.slice(0, 200), false);
+        return null;
+      }
+      const created = JSON.parse(text);
+      if (created && created.id) {
+        return String(created.id);
+      }
+      _sczLog('api', 'POST Schedules returned 200 but no schedule id', false);
+      return null;
+    } catch (e) {
+      _sczLog('api', 'POST Schedules error: ' + e.message, false);
+      return null;
+    }
+  }
+
+  /**
    * Fetch the list of school-zone schedules for the current country from WME's
    * own API. This is the authoritative source: it returns every schedule with its
    * real `id`, so the user never has to discover a GUID from a zone.
    *
-   * Endpoint shape (ROW):
-   *   /row-Descartes/app/v1/Features/Schedules?countryId=&name=&pageToken=&pageSize=
+   * Endpoint shape:
+   *   /{api_base}/v1/Features/Schedules?countryId=&name=&pageToken=&pageSize=
    * Response: { schedules: { nextPageToken, objects: [{ id, name, description,
    *   type, countryId, usageCount, lockRank, timeframes: [...] }] } }
    *
@@ -2000,9 +2136,7 @@
     }
 
     return new Promise(function (resolve) {
-      // WME serves the same API on both hosts; mirror the current environment.
-      const host = /beta\.waze\.com/.test(location.hostname) ? 'beta.waze.com' : 'www.waze.com';
-      const url = 'https://' + host + '/row-Descartes/app/v1/Features/Schedules' +
+      const url = _sczDescartesSchedulesUrl() +
         '?countryId=' + encodeURIComponent(countryId) +
         '&name=' + encodeURIComponent(nameFilter || '') +
         '&pageToken=&stateIds=&pageSize=100&timeframeRelation=INCLUDE';
@@ -2338,50 +2472,66 @@
     _sczLog('start', 'applying schedule ' + (schoolZoneScheduleItemId ? '"' + schoolZoneScheduleItemId + '" ' : '') +
       '(' + schoolZoneScheduleResolvedId + ') to zone ' + schoolZoneId);
 
+    // Check available write paths before creating a PRIVATE schedule so we never leave an orphan.
+    const ph = wmeSDK && wmeSDK.DataModel && wmeSDK.DataModel.PermanentHazards;
+    const hasSdkUpdate = Boolean(ph && typeof ph.updateSchoolZone === 'function');
+    const Wobj = _getLegacyW();
+    const UpdateObject = _tryLegacyRequire('Waze/Action/UpdateObject');
+    const am = Wobj && Wobj.model && Wobj.model.actionManager;
+    const repo = Wobj && Wobj.model && Wobj.model.permanentHazards;
+    const legacyZone = repo && typeof repo.getObjectById === 'function'
+      ? repo.getObjectById(Number(schoolZoneId))
+      : null;
+    const hasLegacyUpdate = Boolean(UpdateObject && am && typeof am.add === 'function' && legacyZone);
+
+    // Community (PUBLIC) schedules must be linked via a newly created PRIVATE schedule
+    // referencing the community schedule ID; fall back to direct ID if POST fails (e.g. raw PRIVATE GUID).
+    let targetScheduleId = schoolZoneScheduleResolvedId;
+    if (hasSdkUpdate || hasLegacyUpdate) {
+      const linkedPrivateId = await _sczCreateLinkedPrivateSchedule(schoolZoneScheduleResolvedId);
+      if (linkedPrivateId) {
+        targetScheduleId = linkedPrivateId;
+        _sczLog('api', 'created linked PRIVATE schedule ' + linkedPrivateId + ' -> community ' + schoolZoneScheduleResolvedId);
+      } else {
+        _sczLog('api', 'could not create linked PRIVATE schedule; trying scheduleId directly: ' + schoolZoneScheduleResolvedId, false);
+      }
+    }
+
     // --- Tier 1 (future): Official WME SDK write API ---
-    try {
-      const ph = wmeSDK && wmeSDK.DataModel && wmeSDK.DataModel.PermanentHazards;
-      if (ph && typeof ph.updateSchoolZone === 'function') {
+    if (hasSdkUpdate) {
+      try {
         await ph.updateSchoolZone({
           schoolZoneId: Number(schoolZoneId),
-          scheduleId: schoolZoneScheduleResolvedId,
+          scheduleId: targetScheduleId,
         });
         const confirmed = await _sczGetSchoolZone(schoolZoneId);
-        if (confirmed && String(confirmed.scheduleId) === schoolZoneScheduleResolvedId) {
-          _sczLog('verify', 'applied schedule via official WME SDK: ' + schoolZoneScheduleResolvedId);
+        if (confirmed && String(confirmed.scheduleId) === targetScheduleId) {
+          _sczLog('verify', 'applied schedule via official WME SDK: ' + targetScheduleId);
           _sczToast('School schedule applied.');
           return true;
         }
+      } catch (sdkErr) {
+        _sczLog('sdk', 'official SDK updateSchoolZone failed, trying legacy UpdateObject: ' + sdkErr.message, false);
       }
-    } catch (sdkErr) {
-      _sczLog('sdk', 'official SDK updateSchoolZone failed, trying legacy UpdateObject: ' + sdkErr.message, false);
     }
 
     // --- Tier 2 (current primary): Legacy W.model.actionManager.add(UpdateObject) ---
-    // Verified on live WME: PermanentHazard.attributes.scheduleId accepts a GUID directly
-    // via UpdateObject and saves cleanly with zero modal/DOM churn.
-    try {
-      const Wobj = _getLegacyW();
-      const UpdateObject = _tryLegacyRequire('Waze/Action/UpdateObject');
-      const am = Wobj && Wobj.model && Wobj.model.actionManager;
-      const repo = Wobj && Wobj.model && Wobj.model.permanentHazards;
-      const legacyZone = repo && typeof repo.getObjectById === 'function'
-        ? repo.getObjectById(Number(schoolZoneId))
-        : null;
-
-      if (UpdateObject && am && typeof am.add === 'function' && legacyZone) {
-        am.add(new UpdateObject(legacyZone, { scheduleId: schoolZoneScheduleResolvedId }));
+    // Assigns the newly linked PRIVATE scheduleId (from POST /Features/Schedules) directly
+    // onto the PermanentHazard with zero modal/DOM churn.
+    if (hasLegacyUpdate) {
+      try {
+        am.add(new UpdateObject(legacyZone, { scheduleId: targetScheduleId }));
         const confirmed = await _sczGetSchoolZone(schoolZoneId);
-        if (confirmed && String(confirmed.scheduleId) === schoolZoneScheduleResolvedId) {
-          _sczLog('verify', 'applied schedule via legacy UpdateObject: ' + schoolZoneScheduleResolvedId);
+        if (confirmed && String(confirmed.scheduleId) === targetScheduleId) {
+          _sczLog('verify', 'applied schedule via legacy UpdateObject: ' + targetScheduleId);
           _sczToast('School schedule applied' +
             (schoolZoneScheduleItemId ? ': <b>' + schoolZoneScheduleItemId + '</b>' : '.'));
           return true;
         }
         _sczLog('legacy', 'UpdateObject ran but SDK did not confirm scheduleId — falling back to UI dialog', false);
+      } catch (legacyErr) {
+        _sczLog('legacy', 'UpdateObject failed, falling back to UI dialog: ' + legacyErr.message, false);
       }
-    } catch (legacyErr) {
-      _sczLog('legacy', 'UpdateObject failed, falling back to UI dialog: ' + legacyErr.message, false);
     }
 
     // --- Tier 3 (fallback): Native shadow-DOM schedule dialog ---
@@ -2501,12 +2651,99 @@
    * Remove the injected panel and stop any observer still waiting on a previous selection.
    * Kept as one helper so the "tear down" step can never be run in only half the paths.
    */
+  let sczInjectSeq = 0;
+
   function dropSchoolZonePanel() {
+    sczInjectSeq++;
     if (sczInjectObserver) {
       try { sczInjectObserver.disconnect(); } catch (e) { /* already gone */ }
       sczInjectObserver = null;
     }
     $('#poi-scz-panel').remove();
+  }
+
+  /**
+   * Locate the school-zone editor host container and insertion anchor inside `#edit-panel`.
+   * Works in both WME Beta (`data-testid="school-zone-banner"`, `data-testid="permanent-hazard-feature-editor"`)
+   * and WME Production (where all `data-testid` attributes are stripped).
+   *
+   * Rejects stale DOM from a previously selected school zone by verifying `wz-section-header[subtitle]`
+   * does not advertise a different numeric ID than `hazardId`.
+   *
+   * @param {number|string} hazardId
+   * @returns {{ host: Element, afterNode: Element|null, beforeNode: Element|null }|null}
+   */
+  function _findSchoolZoneEditorAnchor(hazardId) {
+    const editPanel = document.getElementById('edit-panel');
+    const root = editPanel || document;
+    const idToken = hazardId !== undefined && hazardId !== null && hazardId !== '' ? String(hazardId) : null;
+    const isPositiveNumericId = idToken !== null && /^\d+$/.test(idToken);
+    const idRegex = isPositiveNumericId
+      ? new RegExp('(?:^|\\D)' + idToken + '(?:$|\\D)')
+      : null;
+
+    const columns = root.querySelectorAll(
+      '[data-testid="permanent-hazard-feature-editor"] div[class*="sidebarColumn"], div[class*="sidebarColumn"]'
+    );
+
+    const isSchoolZoneColumn = function (col) {
+      if (col.querySelector('[data-testid="school-zone-banner"]')) return true;
+      if (col.querySelector('#school-zone-name, #school-zone-speed-limit')) return true;
+      const header = col.querySelector('wz-section-header');
+      if (header) {
+        if (header.querySelector('img[src*="school-zone"]')) return true;
+        if (/school\s*zone/i.test(header.getAttribute('headline') || '')) return true;
+      }
+      return false;
+    };
+
+    const matchesHazardId = function (col) {
+      if (!idRegex) return true; // unsaved / negative ID — cannot match server ID in subtitle
+      const header = col.querySelector('wz-section-header[subtitle]');
+      if (!header) return true;
+      const sub = header.getAttribute('subtitle') || '';
+      // If subtitle explicitly shows a numeric ID (e.g. "ID: 3882651"), it MUST match hazardId
+      // so we never inject into the outgoing previous school zone before React swaps the DOM.
+      if (/\d+/.test(sub)) return idRegex.test(sub);
+      return true;
+    };
+
+    let targetCol = null;
+    for (let i = 0; i < columns.length; i++) {
+      const col = columns[i];
+      if (!isSchoolZoneColumn(col)) continue;
+      if (!matchesHazardId(col)) continue;
+      targetCol = col;
+      break;
+    }
+
+    if (!targetCol) {
+      const betaBanner = _sczDeepQuery(_SCZ.BANNER);
+      if (betaBanner && betaBanner.parentElement && matchesHazardId(betaBanner.parentElement)) {
+        return { host: betaBanner.parentElement, afterNode: betaBanner, beforeNode: null };
+      }
+      return null;
+    }
+
+    const banner = targetCol.querySelector('[data-testid="school-zone-banner"]') ||
+      targetCol.querySelector(':scope > wz-banner') ||
+      targetCol.querySelector('wz-banner');
+    if (banner && banner.parentElement === targetCol) {
+      return { host: targetCol, afterNode: banner, beforeNode: null };
+    }
+
+    const tabs = targetCol.querySelector(':scope > wz-tabs') || targetCol.querySelector('wz-tabs');
+    if (tabs && tabs.parentElement === targetCol) {
+      return { host: targetCol, afterNode: null, beforeNode: tabs };
+    }
+
+    const alertsOrHeader = targetCol.querySelector(':scope > wz-alerts-group') ||
+      targetCol.querySelector(':scope > wz-section-header');
+    if (alertsOrHeader && alertsOrHeader.parentElement === targetCol) {
+      return { host: targetCol, afterNode: alertsOrHeader, beforeNode: null };
+    }
+
+    return null;
   }
 
   /**
@@ -2516,7 +2753,9 @@
    * selected.
    */
   async function injectSchoolZoneSchedulePanel(wmeSDK) {
+    const seq = ++sczInjectSeq;
     const selection = await wmeSDK.Editing.getSelection();
+    if (seq !== sczInjectSeq) return; // superseded by a newer event
 
     // Only a single permanent hazard can host this panel. Drop any leftover panel first,
     // then bail — the selection-changed handler relies on this to clean up.
@@ -2527,32 +2766,25 @@
 
     const hazardId = selection.ids[0];
     const zone = await _sczGetSchoolZone(hazardId);
+    if (seq !== sczInjectSeq) return; // superseded while awaiting SDK
     if (!zone) { dropSchoolZonePanel(); return; } // not a school zone
 
-    // The hazard id must travel with the zone: tryInjectSchoolZonePanel()'s scope has no
-    // `selection`, and the panel's Apply button needs the id long after the selection may
-    // have moved.
-
-    // Already showing this zone — leave the panel alone. WME re-fires selection/editor
-    // events on plain re-renders, and tearing the panel down each time made Choose/Apply
-    // flicker and restarted the observer for no reason.
+    // Already showing this zone in a live DOM node — leave the panel alone.
     const currentPanel = document.getElementById('poi-scz-panel');
-    if (currentPanel && currentPanel.dataset.hazardId === String(hazardId)) return;
+    if (currentPanel && currentPanel.isConnected && currentPanel.dataset.hazardId === String(hazardId)) return;
 
-    // A different zone (or no panel yet) — rebuild from scratch.
-    dropSchoolZonePanel();
+    // A different zone (or no panel yet) — tear down any stale observer/panel without bumping seq.
+    if (sczInjectObserver) {
+      try { sczInjectObserver.disconnect(); } catch (e) { /* already gone */ }
+      sczInjectObserver = null;
+    }
+    $('#poi-scz-panel').remove();
 
     if (tryInjectSchoolZonePanel(wmeSDK, zone, hazardId)) return;
 
-    // Not mounted yet. Rather than polling on a fixed interval — which adds up to ~2s of
-    // latency on top of the event delay — watch the DOM and inject the moment the banner
-    // exists. WME renders it in a burst with the tab bar, so this fires in the same frame.
+    // Not mounted yet (or still showing the previous zone's DOM). Watch for React to mount
+    // the new school zone editor and inject the moment it appears.
     var deadline = Date.now() + 10000;
-    // `settled` closes the observer over its own one-shot state, so a stale callback (this
-    // script may start a new observer on the next event) can never log or disconnect twice.
-    // Without it, every map-redraw mutation after the deadline re-printed "gave up".
-    // `myObserver` (not the module-level variable) is what gets disconnected, so an old
-    // callback can never tear down an observer that a newer call already installed.
     var settled = false;
     var myObserver = null;
     function settle() {
@@ -2565,20 +2797,22 @@
     }
 
     myObserver = new MutationObserver(function () {
-      if (settled) return;
+      if (settled || seq !== sczInjectSeq) {
+        settle();
+        return;
+      }
       if (tryInjectSchoolZonePanel(wmeSDK, zone, hazardId)) {
         settle();
         return;
       }
       if (Date.now() > deadline) {
-        // Give up quietly: the panel is an enhancement, and a zone whose editor is not
-        // rendered (a hazard being created before the editor is ready) is a legitimate miss.
         _sczLog('inject', 'gave up waiting for the schedule panel to mount', false);
         settle();
       }
     });
     sczInjectObserver = myObserver;
-    myObserver.observe(document.body, { childList: true, subtree: true });
+    var observeRoot = document.getElementById('edit-panel') || document.body;
+    myObserver.observe(observeRoot, { childList: true, subtree: true });
   }
 
   /**
@@ -2592,37 +2826,22 @@
   function tryInjectSchoolZonePanel(wmeSDK, zone, hazardId) {
     if (!zone) return true; // not a school zone — nothing to do
 
-    // Already showing this zone's panel — done. This MUST be the first check: on a zone
-    // that already carries a schedule there is no "Create a schedule" button, so the
-    // mounted-state probe below would otherwise keep reporting "not mounted" while our
-    // panel sits in the DOM, and the observer would never settle.
     const existingPanel = document.getElementById('poi-scz-panel');
-    if (existingPanel && existingPanel.dataset.hazardId === String(hazardId)) return true;
+    if (existingPanel && existingPanel.isConnected && existingPanel.dataset.hazardId === String(hazardId)) return true;
 
-    // The anchor is the school-zone banner, which sits above the tab bar and exists in
-    // both states (with and without a schedule) — the panel goes directly underneath it,
-    // so it never moves when the tab content switches. The tab content is deliberately NOT
-    // required: its testids differ between the empty state and the schedule-card state,
-    // and requiring them is what left this function returning false forever.
-    const banner = _sczDeepQuery(_SCZ.BANNER);
-    if (!banner) return false; // not mounted yet — keep watching
+    const anchor = _findSchoolZoneEditorAnchor(hazardId);
+    if (!anchor || !anchor.host) return false; // not mounted yet (or still showing previous zone)
 
-    // Insert directly below the banner, i.e. between it and the tab bar.
-    const host = banner.parentNode;
-    if (!host) return false;
-    if (host.querySelector('#poi-scz-panel')) return true; // already injected
+    const host = anchor.host;
+    if (host.querySelector('#poi-scz-panel[data-hazard-id="' + String(hazardId) + '"]')) return true;
+    const staleInHost = host.querySelector('#poi-scz-panel');
+    if (staleInHost) staleInHost.remove();
 
-    // Styling follows the Nepali GIS Layers panel: a card, an uppercase accent title
-    // bar, and full-width solid buttons with a hover shade. Classes are prefixed
-    // `poi-scz-` and the rules are injected once, so this stays out of the inline
-    // style soup and matches the rest of the ecosystem.
     injectSchoolZoneScheduleStyles();
 
     const panel = document.createElement('div');
     panel.id = 'poi-scz-panel';
     panel.className = 'poi-scz-panel';
-    // Identifies which zone the panel belongs to, so a re-render for the SAME zone is a
-    // no-op and a re-render for a DIFFERENT zone replaces it.
     panel.dataset.hazardId = String(hazardId === undefined || hazardId === null ? '' : hazardId);
     panel.innerHTML =
       '<div class="poi-scz-card">' +
@@ -2633,10 +2852,13 @@
         '</div>' +
       '</div>';
 
-    // Insert right after the banner. Using the banner (not the tab) keeps the placement
-    // outside the tab content, so it never moves when the tab switches between the
-    // empty-state and the schedule card.
-    host.insertBefore(panel, banner.nextSibling);
+    if (anchor.afterNode && anchor.afterNode.parentNode === host) {
+      host.insertBefore(panel, anchor.afterNode.nextSibling);
+    } else if (anchor.beforeNode && anchor.beforeNode.parentNode === host) {
+      host.insertBefore(panel, anchor.beforeNode);
+    } else {
+      host.appendChild(panel);
+    }
 
     _sczRefreshUi(); // render the chosen/unset state on first paint
 
