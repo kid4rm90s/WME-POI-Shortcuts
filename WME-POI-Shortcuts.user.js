@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            WME POI Shortcuts
 // @namespace       https://greasyfork.org/users/1087400
-// @version         2026.12.11.003
+// @version         2026.12.22.001
 // @description     Various UI changes to make editing faster and easier.
 // @author          kid4rm90s & copilot
 // @include         /^https:\/\/(www|beta)\.waze\.com\/(?!user\/)(.{2,6}\/)?editor\/?.*$/
@@ -33,10 +33,7 @@
 
   const updateMessage = `
       <strong>WHAT'S NEW :-</strong><br><br>
-      + Fixed <b>School Zone</b> creation in WME Beta (v2.385+) where the updated draw menu broke <code>wme-sdk-plus</code> initialization, and avoided the deprecated sync-mode SDK warning<br>
-      + Fixed <b>School Zone</b> schedule application to properly link community schedules by creating a zone-specific schedule before assigning it<br>
-      + Fixed the <b>POI Shortcuts — schedule</b> panel in the School Zone editor so it reliably appears in both WME Beta and Production and when switching between school zones<br>
-      + and other minor bug fixes and improvements.<br><br>
+      + Fixed Permanent Hazards were not playing nicely with WME Studio.<br><br>
   `;
   const scriptName = GM_info.script.name;
   const scriptVersion = GM_info.script.version;
@@ -1530,10 +1527,10 @@
       if (label && label.trim()) return label.trim();
 
       // Pattern 2: shadow DOM text content
-      if (el.shadowRoot) {
-        var shadowText = el.shadowRoot.textContent.trim();
-        if (shadowText) return shadowText;
-      }
+      // if (el.shadowRoot) {
+      //   var shadowText = el.shadowRoot.textContent.trim();
+      //   if (shadowText) return shadowText;
+      // }
 
       // Pattern 3: parent element text content (excluding the checkbox itself)
       var parent = el.parentElement;
