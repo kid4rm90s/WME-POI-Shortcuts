@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            WME POI Shortcuts Beta
 // @namespace       https://greasyfork.org/users/1087400
-// @version         2026.12.22.001
+// @version         2026.12.26.002
 // @description     Various UI changes to make editing faster and easier.
 // @author          kid4rm90s & copilot
 // @include         /^https:\/\/(www|beta)\.waze\.com\/(?!user\/)(.{2,6}\/)?editor\/?.*$/
@@ -35,6 +35,7 @@
 
   const updateMessage = `
       <strong>WHAT'S NEW :-</strong><br><br>
+      + New <b>Major Traffic Event (MTE)</b> corridor tool: added <b>Draw line on map</b> by configurable width (5–100 m) inside the MTE <i>Impacted area</i> section and sidebar tab — draws a line via WME SDK, buffers it with Turf.js, and fills <b>Enter coordinates</b> automatically.<br>
       + Fixed Permanent Hazards were not playing nicely with WME Studio.<br><br>
   `;
   const scriptName = GM_info.script.name;
@@ -353,6 +354,29 @@
     };
   }
 
+  /**
+   * Safe wrapper around `Editing.getSelection()`.
+   * WME SDK throws `WMEError: Selection contains an unexpected object type ...`
+   * when unsupported feature types (such as `majorTrafficEvent`) are selected.
+   * @param {Object} [sdk]
+   * @returns {Promise<Object|null>}
+   */
+  async function _safeGetSelection(sdk) {
+    const target = sdk || wmeSDK;
+    if (!target || !target.Editing || typeof target.Editing.getSelection !== 'function') {
+      return null;
+    }
+    try {
+      return await target.Editing.getSelection();
+    } catch (e) {
+      if (e && /unexpected object type/i.test(String(e.message || e))) {
+        return null;
+      }
+      Logger.warn('Editing.getSelection() failed:', e);
+      return null;
+    }
+  }
+
   // Debounced version of injection functions
   const debouncedInjectSwapButton = debounce((wmeSDK) => injectSwapNamesButton(wmeSDK), 100);
   const debouncedInjectButtonStation = debounce((wmeSDK) => injectButtonStation(wmeSDK), 100);
@@ -516,6 +540,9 @@
   let schoolZoneWidth = 10; // Default width (meters) of the drawn line when creating school zones via draw line
   let mapCommentWidth = 10; // Default corridor width (meters) when creating a map comment area via draw line
   let mapCommentLock = 0; // Lock rank (0-based) applied to new map comments; 0 = no lock
+  const MTE_WIDTH_MIN = 5;
+  const MTE_WIDTH_MAX = 100;
+  let mteLineWidth = 20; // Default corridor width (meters, 5–100) for MTE impacted area draw-line tool
   let schoolZoneScheduleItemId = ''; // schedule NAME used to search WME's dropdown
   let schoolZoneScheduleResolvedId = ''; // the id picked from WME's schedule list
   // Which country the stored choice belongs to. A schedule is country-scoped, so a
@@ -568,6 +595,14 @@
     }
   } catch (e) {
     mapCommentLock = 0;
+  }
+  try {
+    const storedMteLineWidth = parseInt(localStorage.getItem('wme-poi-shortcuts-mte-line-width'), 10);
+    if (!isNaN(storedMteLineWidth) && storedMteLineWidth >= MTE_WIDTH_MIN && storedMteLineWidth <= MTE_WIDTH_MAX) {
+      mteLineWidth = storedMteLineWidth;
+    }
+  } catch (e) {
+    mteLineWidth = 20;
   }
   try {
     schoolZoneScheduleItemId = localStorage.getItem('wme-poi-shortcuts-school-zone-schedule-item-id') || '';
@@ -812,6 +847,10 @@
       // Attach a passive spy on W.model.actionManager.add so PermanentHazard action
       // constructors (AddPermanentHazard / DeletePermanentHazard) are captured if used.
       _installLegacyHazardActionSpy();
+
+      // Watch for the Major Traffic Event (MTE) editor view so the Draw Line by Width
+      // helper injects automatically when creating or editing an event.
+      _installMteDrawLineObserver(wmeSDK);
     };
 
     if (await wmeSDK.State.isReady()) {
@@ -881,7 +920,7 @@
     }
     // query the WME data model
     // Example: Get the currently selected segment if available
-    const selection = await wmeSDK.Editing.getSelection();
+    const selection = await _safeGetSelection(wmeSDK);
     let mySegment;
     if (selection && selection.objectType === 'segment' && selection.ids && selection.ids.length === 1) {
       mySegment = await wmeSDK.DataModel.Segments.getById({ segmentId: selection.ids[0] });
@@ -919,9 +958,14 @@
     wmeSDK.Events.on({
       eventName: 'wme-feature-editor-opened',
       eventHandler: safeAsync(async (payload) => {
+        if (!payload) return;
+        if (payload.featureType === 'majorTrafficEvent') {
+          tryInjectMteDrawLinePanel(wmeSDK);
+          return;
+        }
         // Fires for EVERY hazard type (toll booth, camera, curve...), so filter to
         // permanent hazards first and let each injector check the specific hazard type.
-        if (!payload || payload.featureType !== 'permanentHazard') return;
+        if (payload.featureType !== 'permanentHazard') return;
         // No fixed delay: the injectors watch for the panel to mount and inject the
         // moment it does, so a timeout here only added latency to the common case.
         await injectSchoolZoneSchedulePanel(wmeSDK);
@@ -932,7 +976,7 @@
     wmeSDK.Events.on({
       eventName: 'wme-selection-changed',
       eventHandler: safeAsync(async () => {
-        const currentSelection = await wmeSDK.Editing.getSelection();
+        const currentSelection = await _safeGetSelection(wmeSDK);
 
         // School zones and convertible hazards are permanent hazards, not venues — handle
         // them before the venue-only guard below, which returns early for everything else.
@@ -1424,6 +1468,14 @@
       <div class="wme-poi-box-row">
         <span class="wme-poi-sub-label">Lock:</span>
         ${buildMapCommentLockDropdown()}
+      </div>
+    </div>
+    <div class="wme-poi-box">
+      <div class="wme-poi-box-title">Major Traffic Event (MTE)</div>
+      <div class="wme-poi-box-row">
+        <span class="wme-poi-sub-label">Line width:</span>
+        <input type="number" id="_inputMteLineWidth" value="${mteLineWidth}" min="${MTE_WIDTH_MIN}" max="${MTE_WIDTH_MAX}" style="width:50px;" />
+        <span class="wme-poi-sub-label">m (${MTE_WIDTH_MIN}–${MTE_WIDTH_MAX})</span>
       </div>
     </div>`;
     html += `<div class="wme-poi-help">You can bind keyboard shortcuts using WME's native shortcuts section.</div>`;
@@ -2751,7 +2803,7 @@
    */
   async function injectSchoolZoneSchedulePanel(wmeSDK) {
     const seq = ++sczInjectSeq;
-    const selection = await wmeSDK.Editing.getSelection();
+    const selection = await _safeGetSelection(wmeSDK);
     if (seq !== sczInjectSeq) return; // superseded by a newer event
 
     // Only a single permanent hazard can host this panel. Drop any leftover panel first,
@@ -3713,7 +3765,7 @@
       }
       await new Promise(function (resolve) { setTimeout(resolve, 300); });
       let selection = null;
-      try { selection = await wmeSDK.Editing.getSelection(); } catch (e) { selection = null; }
+      try { selection = await _safeGetSelection(wmeSDK); } catch (e) { selection = null; }
       selectionOk = !!(selection && selection.objectType === 'permanentHazard' &&
         selection.ids && String(selection.ids[0]) === String(hazardId));
     }
@@ -4210,7 +4262,7 @@
         }
       } catch (e) { /* carry on if unavailable */ }
 
-      const selection = await wmeSDK.Editing.getSelection();
+      const selection = await _safeGetSelection(wmeSDK);
       if (!selection || selection.objectType !== 'permanentHazard' ||
           !selection.ids || selection.ids.length !== 1) {
         warnUser('Select a single <b>' + config.sourceLabel + '</b> on the map first.');
@@ -4522,7 +4574,7 @@
   }
 
   async function injectHazardConvertPanel(wmeSDK) {
-    const selection = await wmeSDK.Editing.getSelection();
+    const selection = await _safeGetSelection(wmeSDK);
     if (!selection || selection.objectType !== 'permanentHazard' || !selection.ids || selection.ids.length !== 1) {
       dropHazardConvertPanel();
       return;
@@ -4686,7 +4738,7 @@
       setTimeout(safeAsync(async function () {
         var selection = null;
         try {
-          selection = await wmeSDK.Editing.getSelection();
+          selection = await _safeGetSelection(wmeSDK);
         } catch (e) { /* ignore */ }
         var stillSelected = selection
           && selection.objectType === 'mapComment'
@@ -4745,6 +4797,367 @@
       return ring.concat([[first[0], first[1]]]);
     });
     return { type: 'Polygon', coordinates: rings };
+  }
+
+  // =========================================================================
+  // Major Traffic Event (MTE) — Draw Line by Width -> Enter Coordinates
+  // =========================================================================
+  let mteDrawLineObserver = null;
+  let mteDrawLineBusy = false;
+
+  /**
+   * Persist MTE corridor line width (clamped to MTE_WIDTH_MIN..MTE_WIDTH_MAX) and
+   * synchronize both the sidebar tab input and any mounted inline MTE panel input.
+   * @param {number|string} rawValue
+   * @returns {number|null} The saved width, or null if invalid.
+   */
+  function _setMteLineWidth(rawValue) {
+    const parsed = parseInt(rawValue, 10);
+    if (isNaN(parsed) || parsed < MTE_WIDTH_MIN || parsed > MTE_WIDTH_MAX) {
+      return null;
+    }
+    mteLineWidth = parsed;
+    try {
+      localStorage.setItem('wme-poi-shortcuts-mte-line-width', String(parsed));
+    } catch (e) { /* ignore storage errors */ }
+    const sidebarInput = document.getElementById('_inputMteLineWidth');
+    if (sidebarInput && sidebarInput.value !== String(parsed)) {
+      sidebarInput.value = String(parsed);
+    }
+    const inlineInput = document.getElementById('_poiMteWidthInput');
+    if (inlineInput && inlineInput.value !== String(parsed)) {
+      inlineInput.value = String(parsed);
+    }
+    return parsed;
+  }
+
+  /**
+   * Buffer a GeoJSON LineString into a closed GeoJSON Polygon with the given total width (meters).
+   */
+  function _lineToBufferedPolygon(lineGeometry, widthMeters) {
+    const coords = (lineGeometry && lineGeometry.coordinates) || [];
+    if (coords.length < 2) {
+      throw new Error('The drawn line is too short — draw at least two points.');
+    }
+    const buffered = turf.buffer(lineGeometry, widthMeters / 2, { units: 'meters', steps: 8 });
+    if (!buffered || !buffered.geometry) {
+      throw new Error('Could not build an area from the drawn line.');
+    }
+    let poly = buffered.geometry;
+    if (poly.type === 'MultiPolygon') {
+      let largest = null;
+      let largestArea = -1;
+      poly.coordinates.forEach(function (rings) {
+        const part = turf.polygon(rings);
+        const area = turf.area(part);
+        if (area > largestArea) { largestArea = area; largest = part; }
+      });
+      poly = largest ? largest.geometry : null;
+    }
+    return _ensureClosedPolygon(poly);
+  }
+
+  /** Convert a closed GeoJSON Polygon outer ring into WKT `POLYGON((lon lat, ...))`. */
+  function _polygonToWkt(polygonGeometry) {
+    const ring = polygonGeometry && polygonGeometry.coordinates && polygonGeometry.coordinates[0];
+    if (!Array.isArray(ring) || ring.length < 4) {
+      throw new Error('Invalid polygon geometry.');
+    }
+    const coordText = ring.map(function (pt) {
+      return Number(pt[0]).toFixed(6) + ' ' + Number(pt[1]).toFixed(6);
+    }).join(', ');
+    return 'POLYGON((' + coordText + '))';
+  }
+
+  /** Build candidate coordinate strings (GeoJSON Polygon, GeoJSON Feature, WKT) for WME's MTE input. */
+  function _polygonToMteCoordinateCandidates(polygonGeometry) {
+    return [
+      JSON.stringify(polygonGeometry),
+      JSON.stringify({ type: 'Feature', geometry: polygonGeometry, properties: {} }),
+      _polygonToWkt(polygonGeometry),
+    ];
+  }
+
+  /** Click a Waze web component (`wz-button`) via its shadow `<button>` when present. */
+  function _clickWzButton(el) {
+    if (!el) return false;
+    const inner = el.shadowRoot && el.shadowRoot.querySelector('button');
+    if (inner) {
+      inner.click();
+    } else {
+      el.click();
+    }
+    return true;
+  }
+
+  /** Set the value of a `<wz-text-input>` so React/Stencil controlled state picks it up. */
+  function _setWzTextInputValue(wzInput, value) {
+    if (!wzInput) return false;
+    const inner = wzInput.shadowRoot && wzInput.shadowRoot.querySelector('input');
+    if (inner) {
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+      if (setter) {
+        setter.call(inner, value);
+      } else {
+        inner.value = value;
+      }
+      inner.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+      inner.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+    }
+    try { wzInput.value = value; } catch (e) { /* ignore */ }
+    wzInput.setAttribute('value', value);
+    wzInput.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+    wzInput.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+    return true;
+  }
+
+  /** Locate the "Enter coordinates" button inside the MTE General tab. */
+  function _findMteInsertCoordsButton(mteGeneral) {
+    if (!mteGeneral) return null;
+    const byTestId = mteGeneral.querySelector('[data-testid="mte-impact-area-insert-coordinates"]');
+    if (byTestId) return byTestId;
+    const btns = mteGeneral.querySelectorAll('wz-button');
+    for (let i = 0; i < btns.length; i++) {
+      if (btns[i].querySelector('i.w-icon-coordinates') || /enter\s*coordinates/i.test((btns[i].textContent || '').trim())) {
+        return btns[i];
+      }
+    }
+    return null;
+  }
+
+  /** Locate the MTE coordinates text input in both Beta (data-testid) and Prod (no data-testid). */
+  function _findMteCoordsInput(mteRoot) {
+    if (!mteRoot) return null;
+    const byTestId = mteRoot.querySelector('[data-testid="mte-impact-area-insert-coordinates-text-input"]');
+    if (byTestId) return byTestId;
+    const areaContainer = mteRoot.querySelector('div[class*="addAreaContainer"]') || mteRoot;
+    const inputs = areaContainer.querySelectorAll('wz-text-input');
+    for (let i = 0; i < inputs.length; i++) {
+      if (inputs[i].querySelector('i.w-icon-x[slot="trailing-icon"]')) {
+        return inputs[i];
+      }
+    }
+    if (areaContainer !== mteRoot && inputs.length === 1) {
+      return inputs[0];
+    }
+    return null;
+  }
+
+  /** Locate the "Create polygon" submit button shown after opening Enter coordinates. */
+  function _findMteCreatePolygonButton(mteRoot) {
+    if (!mteRoot) return null;
+    const byTestId = mteRoot.querySelector(
+      '[data-testid*="create-polygon"], [data-testid*="insert-coordinates-submit"], [data-testid*="apply-coordinates"]'
+    );
+    if (byTestId) return byTestId;
+    const byClass = mteRoot.querySelector('div[class*="showOnMapButtonContainer"] wz-button');
+    if (byClass) return byClass;
+    const btns = mteRoot.querySelectorAll('wz-button');
+    for (let i = 0; i < btns.length; i++) {
+      if (/create\s*polygon/i.test((btns[i].textContent || '').trim())) {
+        return btns[i];
+      }
+    }
+    return null;
+  }
+
+  /** Wait until `getter()` returns a truthy element or `timeoutMs` elapses. */
+  async function _waitForElement(getter, timeoutMs) {
+    const deadline = Date.now() + (timeoutMs || 3000);
+    while (Date.now() < deadline) {
+      const found = getter();
+      if (found) return found;
+      await _sleep(80);
+    }
+    return null;
+  }
+
+  /**
+   * Draw a line on the map with WME SDK, buffer it into a polygon of `mteLineWidth` meters,
+   * and feed the resulting WKT into the MTE "Enter coordinates" -> "Create polygon" flow.
+   */
+  async function _runMteDrawLineToCoordinates(wmeSDK) {
+    if (mteDrawLineBusy) return;
+    mteDrawLineBusy = true;
+    try {
+      const inlineInput = document.getElementById('_poiMteWidthInput');
+      if (inlineInput) {
+        const saved = _setMteLineWidth(inlineInput.value);
+        if (saved === null) {
+          inlineInput.value = String(mteLineWidth);
+          WazeToastr.Alerts.warning('POI Shortcut', `MTE line width must be between <b>${MTE_WIDTH_MIN}</b> and <b>${MTE_WIDTH_MAX}</b> m.`, false, false, 2500);
+          return;
+        }
+      }
+
+      const width = mteLineWidth;
+      try {
+        WazeToastr.Alerts.info('POI Shortcut', `Draw the <b>Event</b> corridor line on the map (<b>${width} m</b> wide). Double-click to finish.`, false, false, 3500);
+      } catch (e) { Logger.warn('WazeToastr.Alerts.info failed:', e); }
+
+      let drawn;
+      try {
+        drawn = await wmeSDK.Map.drawLine();
+      } catch (drawErr) {
+        Logger.info('[MTE DrawLine] Drawing cancelled or interrupted:', drawErr);
+        return;
+      }
+
+      const lineGeometry = drawn && drawn.geometry ? drawn.geometry : drawn;
+      const polygon = _lineToBufferedPolygon(lineGeometry, width);
+      if (!polygon) {
+        throw new Error('Could not generate a valid polygon from the drawn line.');
+      }
+      const candidates = _polygonToMteCoordinateCandidates(polygon);
+
+      const mteView = document.querySelector('[data-testid="mte-edit-view"]') || document.getElementById('mte-edit-general') || document;
+      const mteGeneral = document.getElementById('mte-edit-general') || mteView;
+
+      // Ensure "Enter coordinates" input is mounted
+      let coordsInput = _findMteCoordsInput(mteView);
+      if (!coordsInput) {
+        const insertBtn = _findMteInsertCoordsButton(mteGeneral);
+        if (!insertBtn) {
+          throw new Error('Could not find the "Enter coordinates" button in the MTE panel.');
+        }
+        _clickWzButton(insertBtn);
+        coordsInput = await _waitForElement(function () {
+          const root = document.querySelector('[data-testid="mte-edit-view"]') || document.getElementById('mte-edit-general') || document;
+          return _findMteCoordsInput(root);
+        }, 3000);
+      }
+      if (!coordsInput) {
+        throw new Error('Coordinates input did not appear after clicking "Enter coordinates".');
+      }
+
+      // Try GeoJSON Polygon -> GeoJSON Feature -> WKT until WME validates with no error-message
+      // and enables the "Create polygon" button.
+      let createBtn = null;
+      for (let c = 0; c < candidates.length; c++) {
+        _setWzTextInputValue(coordsInput, candidates[c]);
+        await _sleep(150);
+        const errMsg = (coordsInput.getAttribute('error-message') || '').trim();
+        const root = document.querySelector('[data-testid="mte-edit-view"]') || document.getElementById('mte-edit-general') || document;
+        const btn = _findMteCreatePolygonButton(root);
+        if (!errMsg && btn && !btn.hasAttribute('disabled') && !btn.disabled) {
+          createBtn = btn;
+          break;
+        }
+      }
+
+      if (!createBtn) {
+        createBtn = await _waitForElement(function () {
+          const root = document.querySelector('[data-testid="mte-edit-view"]') || document.getElementById('mte-edit-general') || document;
+          const btn = _findMteCreatePolygonButton(root);
+          if (!btn) return null;
+          if (btn.hasAttribute('disabled') || btn.disabled) return null;
+          return btn;
+        }, 1200);
+      }
+
+      if (createBtn) {
+        _clickWzButton(createBtn);
+        try {
+          WazeToastr.Alerts.success('POI Shortcut', `Event impacted area created (<b>${width} m</b> wide).`, false, false, 2500);
+        } catch (e) { Logger.warn('WazeToastr.Alerts.success failed:', e); }
+      } else {
+        Logger.warn('[MTE DrawLine] Coordinates populated, but "Create polygon" button was not found or remained disabled.');
+        try {
+          WazeToastr.Alerts.warning('POI Shortcut', 'Coordinates filled — click <b>Create polygon</b> to apply.', false, false, 3500);
+        } catch (e) { Logger.warn('WazeToastr.Alerts.warning failed:', e); }
+      }
+    } catch (err) {
+      Logger.error('[MTE DrawLine] Failed:', err);
+      try {
+        WazeToastr.Alerts.error('POI Shortcut', 'MTE Draw Line failed: ' + err.message, false, false, 3500);
+      } catch (e) { Logger.warn('WazeToastr.Alerts.error failed:', e); }
+    } finally {
+      mteDrawLineBusy = false;
+    }
+  }
+
+  function injectMteDrawLineStyles() {
+    var css = [
+      '.poi-mte-drawline-panel { margin-top: 6px; padding: 6px 8px; border: 1px solid var(--hairline, #ddd); border-radius: 6px; background: var(--background_default, #fff); color: var(--content_default, #333); font-size: 11px; }',
+      '.poi-mte-drawline-title { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.4px; color: var(--content_p2, #666); margin-bottom: 5px; }',
+      '.poi-mte-drawline-row { display: flex; align-items: center; gap: 6px; }',
+      '.poi-mte-drawline-width { width: 52px; padding: 3px 5px; border: 1px solid var(--hairline, #ccc); border-radius: 4px; background: var(--background_default, #fff); color: var(--content_default, #333); font-size: 11px; }',
+      '.poi-mte-drawline-unit { font-size: 11px; color: var(--content_p2, #666); white-space: nowrap; }',
+      '.poi-mte-drawline-btn { flex: 1; padding: 4px 8px; border: none; border-radius: 14px; background: var(--primary, #0099ff); color: #fff; font-size: 11px; font-weight: 600; cursor: pointer; white-space: nowrap; }',
+      '.poi-mte-drawline-btn:hover { filter: brightness(0.92); }',
+    ].join('\n');
+    injectCSSWithID('poi-mte-drawline-styles', css);
+  }
+
+  /**
+   * Inject the inline "Draw line by width" control inside the MTE Impacted Area section
+   * right below the "Enter coordinates" button when the MTE edit view is visible.
+   */
+  function tryInjectMteDrawLinePanel(wmeSDK) {
+    const mteGeneral = document.getElementById('mte-edit-general');
+    if (!mteGeneral) return false;
+
+    const existing = mteGeneral.querySelector('#poi-mte-drawline-panel');
+    if (existing && existing.isConnected) return true;
+
+    const insertBtn = _findMteInsertCoordsButton(mteGeneral);
+    if (!insertBtn || !insertBtn.parentNode) return false;
+
+    injectMteDrawLineStyles();
+
+    const panel = document.createElement('div');
+    panel.id = 'poi-mte-drawline-panel';
+    panel.className = 'poi-mte-drawline-panel';
+    panel.innerHTML =
+      '<div class="poi-mte-drawline-title">POI Shortcuts — Draw line</div>' +
+      '<div class="poi-mte-drawline-row">' +
+        '<input type="number" id="_poiMteWidthInput" class="poi-mte-drawline-width" min="' + MTE_WIDTH_MIN + '" max="' + MTE_WIDTH_MAX + '" value="' + mteLineWidth + '" title="Corridor width in meters (' + MTE_WIDTH_MIN + '–' + MTE_WIDTH_MAX + ')" />' +
+        '<span class="poi-mte-drawline-unit">m</span>' +
+        '<button type="button" id="_poiMteDrawLineBtn" class="poi-mte-drawline-btn">Draw line on map</button>' +
+      '</div>';
+
+    insertBtn.parentNode.insertBefore(panel, insertBtn.nextSibling);
+
+    const widthInput = panel.querySelector('#_poiMteWidthInput');
+    if (widthInput) {
+      widthInput.addEventListener('change', function () {
+        if (_setMteLineWidth(this.value) === null) {
+          this.value = String(mteLineWidth);
+          Logger.warn(`Invalid MTE line width. Must be between ${MTE_WIDTH_MIN} and ${MTE_WIDTH_MAX}.`);
+        }
+      });
+    }
+
+    const drawBtn = panel.querySelector('#_poiMteDrawLineBtn');
+    if (drawBtn) {
+      drawBtn.addEventListener('click', function () {
+        _runMteDrawLineToCoordinates(wmeSDK);
+      });
+    }
+
+    return true;
+  }
+
+  /**
+   * Observe `#sidebar` (which hosts both `#edit-panel` and the Events tab) so the MTE
+   * Draw Line panel mounts automatically whenever "Create event" or an existing MTE opens.
+   */
+  function _installMteDrawLineObserver(wmeSDK) {
+    if (mteDrawLineObserver) return;
+    const root = document.getElementById('sidebar') || document.body;
+    let rafPending = false;
+    mteDrawLineObserver = new MutationObserver(function () {
+      if (rafPending) return;
+      rafPending = true;
+      requestAnimationFrame(function () {
+        rafPending = false;
+        if (document.getElementById('mte-edit-general')) {
+          tryInjectMteDrawLinePanel(wmeSDK);
+        }
+      });
+    });
+    mteDrawLineObserver.observe(root, { childList: true, subtree: true });
+    tryInjectMteDrawLinePanel(wmeSDK);
   }
 
   /**
@@ -5086,7 +5499,7 @@
    * @returns {Promise<Object|null>} - The selected venue or null if invalid selection
    */
   async function getSelectedVenue(wmeSDK) {
-    const selection = await wmeSDK.Editing.getSelection();
+    const selection = await _safeGetSelection(wmeSDK);
 
     if (!selection || selection.objectType !== 'venue' || !selection.ids || selection.ids.length !== 1) {
       try {
@@ -5272,7 +5685,7 @@
       return;
     }
     try {
-      const selection = await wmeSDK.Editing.getSelection();
+      const selection = await _safeGetSelection(wmeSDK);
       if (!selection || selection.objectType !== 'venue' || !selection.ids || selection.ids.length !== 1) {
         Logger.info('No venue selected or invalid selection');
         return;
@@ -6325,7 +6738,7 @@
 
   async function swapPrimaryAndAliasNames(wmeSDK, aliasIndex = 0) {
     // Only run if a venue is selected
-    const selection = await wmeSDK.Editing.getSelection();
+    const selection = await _safeGetSelection(wmeSDK);
     if (!selection || selection.objectType !== 'venue' || !selection.ids || selection.ids.length !== 1) {
       Logger.warn('No venue selected for name swapping');
       return;
@@ -6421,7 +6834,7 @@
     disconnectAliasObserver();
 
     // Only run if a venue is selected
-    const selection = await wmeSDK.Editing.getSelection();
+    const selection = await _safeGetSelection(wmeSDK);
     if (!selection || selection.objectType !== 'venue' || !selection.ids || selection.ids.length !== 1) {
       return;
     }
@@ -7185,7 +7598,7 @@
 
   async function injectServicesPanel(wmeSDK) {
     // Only run if a single venue is selected
-    const selection = await wmeSDK.Editing.getSelection();
+    const selection = await _safeGetSelection(wmeSDK);
     if (!selection || selection.objectType !== 'venue' || !selection.ids || selection.ids.length !== 1) return;
 
     const venueId = selection.ids[0];
@@ -7569,7 +7982,7 @@ Text: "${text}"`;
     $('#poi-translate-container').remove();
 
     // Only run if a venue is selected
-    const selection = await wmeSDK.Editing.getSelection();
+    const selection = await _safeGetSelection(wmeSDK);
     if (!selection || selection.objectType !== 'venue' || !selection.ids || selection.ids.length !== 1) return;
 
     const venueId = selection.ids[0];
@@ -7767,7 +8180,7 @@ Text: "${text}"`;
 
   async function injectButtonStation(wmeSDK) {
     // Only run if a venue is selected
-    const selection = await wmeSDK.Editing.getSelection();
+    const selection = await _safeGetSelection(wmeSDK);
     if (!selection || selection.objectType !== 'venue' || !selection.ids || selection.ids.length !== 1) return;
 
     const venueId = selection.ids[0];
@@ -8007,7 +8420,7 @@ Text: "${text}"`;
 
         if (btnReadSelectedSchoolZoneSchedule) {
           btnReadSelectedSchoolZoneSchedule.addEventListener('click', safeAsync(async function () {
-            const sel = await wmeSDK.Editing.getSelection();
+            const sel = await _safeGetSelection(wmeSDK);
             if (!sel || sel.objectType !== 'permanentHazard' || !sel.ids || sel.ids.length !== 1) {
               _sczToast('Select a single scheduled school zone on the map first.', true);
               return;
@@ -8044,6 +8457,21 @@ Text: "${text}"`;
               // Restore previous valid value if invalid input
               this.value = mapCommentWidth;
               Logger.warn('Invalid map comment width. Must be between 1 and 200.');
+            }
+          });
+        }
+
+        // Add event listener for Major Traffic Event (MTE) Line Width input
+        const inputMteLineWidth = document.getElementById('_inputMteLineWidth');
+        if (inputMteLineWidth) {
+          inputMteLineWidth.value = mteLineWidth;
+          inputMteLineWidth.addEventListener('change', function () {
+            const saved = _setMteLineWidth(this.value);
+            if (saved !== null) {
+              Logger.info(`MTE line width set to ${saved}`);
+            } else {
+              this.value = mteLineWidth;
+              Logger.warn(`Invalid MTE line width. Must be between ${MTE_WIDTH_MIN} and ${MTE_WIDTH_MAX}.`);
             }
           });
         }
