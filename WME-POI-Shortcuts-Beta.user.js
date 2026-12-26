@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            WME POI Shortcuts Beta
 // @namespace       https://greasyfork.org/users/1087400
-// @version         2026.12.26.002
+// @version         2026.12.26.003
 // @description     Various UI changes to make editing faster and easier.
 // @author          kid4rm90s & copilot
 // @include         /^https:\/\/(www|beta)\.waze\.com\/(?!user\/)(.{2,6}\/)?editor\/?.*$/
@@ -21,8 +21,8 @@
 // @require         https://cdn.jsdelivr.net/gh/TheEditorX/wme-sdk-plus@0b212bcaddf3e7983b28b220d120e0dd687a74d1/wme-sdk-plus.js
 // @require         https://greasyfork.org/scripts/523706/code/Google%20Link%20Enhancer%20%28kid4rm90s%20fork%29.js
 // @connect         raw.githubusercontent.com
-// @downloadURL     https://raw.githubusercontent.com/kid4rm90s/WME-POI-Shortcuts/LegacyShortcuts/WME-POI-Shortcuts-Beta.user.js
-// @updateURL       https://raw.githubusercontent.com/kid4rm90s/WME-POI-Shortcuts/LegacyShortcuts/WME-POI-Shortcuts-Beta.user.js
+// @downloadURL     https://raw.githubusercontent.com/kid4rm90s/WME-POI-Shortcuts/Main/WME-POI-Shortcuts-Beta.user.js
+// @updateURL       https://raw.githubusercontent.com/kid4rm90s/WME-POI-Shortcuts/Main/WME-POI-Shortcuts-Beta.user.js
 
 // ==/UserScript==
 
@@ -40,7 +40,7 @@
   `;
   const scriptName = GM_info.script.name;
   const scriptVersion = GM_info.script.version;
-  const downloadUrl = 'https://raw.githubusercontent.com/kid4rm90s/WME-POI-Shortcuts/LegacyShortcuts/WME-POI-Shortcuts-Beta.user.js';
+  const downloadUrl = 'https://raw.githubusercontent.com/kid4rm90s/WME-POI-Shortcuts/Main/WME-POI-Shortcuts-Beta.user.js';
   const forumURL = 'https://greasyfork.org/scripts/545278-wme-poi-shortcuts/feedback';
 
   // Global SDK instance — assigned in initScript() after SDK_INITIALIZED resolves
