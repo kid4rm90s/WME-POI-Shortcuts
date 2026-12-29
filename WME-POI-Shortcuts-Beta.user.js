@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            WME POI Shortcuts Beta
 // @namespace       https://greasyfork.org/users/1087400
-// @version         2026.12.29.004
+// @version         2026.12.29.005
 // @description     Various UI changes to make editing faster and easier.
 // @author          kid4rm90s & copilot
 // @include         /^https:\/\/(www|beta)\.waze\.com\/(?!user\/)(.{2,6}\/)?editor\/?.*$/
@@ -1410,7 +1410,7 @@
       '.wme-poi-field-row > select[id^="poiLock"] { flex: none; width: 38px; }',
       '.wme-poi-field-row > select[id^="poiGeom"] { flex: none; width: 62px; }',
       '#wme-poi-shortcuts-content input[type="checkbox"] { width: 14px !important; height: 14px !important; min-width: 14px; margin: 0 !important; padding: 0 !important; accent-color: var(--primary, #0073e6); cursor: pointer; }',
-      '#wme-poi-shortcuts-content input[type="number"], #wme-poi-shortcuts-content input[type="text"] { box-sizing: border-box; padding: 3px 4px; border: 1px solid var(--hairline, #dadce0); border-radius: 4px; background: var(--background_default, #fff); color: var(--content_default, #333); font-family: inherit; font-size: 10px; }',
+      '#wme-poi-shortcuts-content input[type="number"], #wme-poi-shortcuts-content input { box-sizing: border-box; padding: 3px 4px; border: 1px solid var(--hairline, #dadce0); border-radius: 4px; background: var(--background_default, #fff); color: var(--content_default, #333); font-family: inherit; font-size: 10px; }',
 
       // Settings rows: label wraps its own control (no `for`), so there is never a
       // double-toggle from a for-attribute plus a click handler.
@@ -6046,7 +6046,7 @@
         padding: 0;
         box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
       }
-      input[type="text"].wme-poi-rpp-hn-input {
+      .wme-poi-rpp-hn-row .wme-poi-rpp-hn-pill > input[type="text"].wme-poi-rpp-hn-input {
         width: 56px;
         min-width: 50px;
         max-width: 140px;
@@ -6065,16 +6065,16 @@
         box-shadow: none !important;
         cursor: text;
       }
-      [wz-theme="dark"] input[type="text"].wme-poi-rpp-hn-input {
+      [wz-theme="dark"] .wme-poi-rpp-hn-row .wme-poi-rpp-hn-pill > input[type="text"].wme-poi-rpp-hn-input {
         background-color: #07ff00 !important;
         color: rgb(0, 0, 0) !important;
       }
-      input[type="text"].wme-poi-rpp-hn-input::placeholder {
-        color: rgba(61, 61, 61, 0.55);
+      .wme-poi-rpp-hn-row .wme-poi-rpp-hn-pill > input[type="text"].wme-poi-rpp-hn-input::placeholder {
+        color: rgba(61, 61, 61, 0.55) !important;
         font-weight: bold;
       }
-      [wz-theme="dark"] input[type="text"].wme-poi-rpp-hn-input::placeholder {
-        color: rgba(0, 0, 0, 0.55);
+      [wz-theme="dark"] .wme-poi-rpp-hn-row .wme-poi-rpp-hn-pill > input[type="text"].wme-poi-rpp-hn-input::placeholder {
+        color: rgba(0, 0, 0, 0.55) !important;
       }
       .wme-poi-rpp-hn-cancel {
         width: 26px;
