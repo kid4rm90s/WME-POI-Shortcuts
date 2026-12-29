@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            WME POI Shortcuts Beta
 // @namespace       https://greasyfork.org/users/1087400
-// @version         2026.12.26.003
+// @version         2026.12.29.003
 // @description     Various UI changes to make editing faster and easier.
 // @author          kid4rm90s & copilot
 // @include         /^https:\/\/(www|beta)\.waze\.com\/(?!user\/)(.{2,6}\/)?editor\/?.*$/
@@ -35,8 +35,9 @@
 
   const updateMessage = `
       <strong>WHAT'S NEW :-</strong><br><br>
-      + New <b>Major Traffic Event (MTE)</b> corridor tool: added <b>Draw line on map</b> by configurable width (5–100 m) inside the MTE <i>Impacted area</i> section and sidebar tab — draws a line via WME SDK, buffers it with Turf.js, and fills <b>Enter coordinates</b> automatically.<br>
-      + Fixed Permanent Hazards were not playing nicely with WME Studio.<br><br>
+      + Added <b>Add Residential Point Place (RPP)</b> shortcut: click on the map to show a native-HN-style inline house number input right at the clicked point; press <b>Enter</b> to create the RPP with the house number, optionally snap its navigation point to the nearest segment (including non-drivable segments), inherit the street name from the snapped segment or its nearest named connected segment, and apply configurable RPP auto-lock (<code>None</code> / <code>L1</code>–<code>L6</code>). Press <b>Esc</b> or click <b>×</b> to cancel without creating an RPP.<br>
+      + Added <b>Snap Selected Venue Navpoint to Nearest Segment</b> shortcut to snap any selected venue/RPP's navigation point to the nearest segment (including non-drivable segments).<br>
+      + Added a <b>Residential (RPP)</b> settings box in the sidebar tab with <b>Auto-lock</b>, <b>Snap to nearest segment</b>, <b>Add nearest street name</b>, and <b>Open edit address when RPP selected</b> options.<br><br>
   `;
   const scriptName = GM_info.script.name;
   const scriptVersion = GM_info.script.version;
@@ -536,6 +537,9 @@
   let gleEnabled = false;
   let gleShowTempClosed = true;
   let openEditAddressOnRPP = false;
+  let rppLockRank = null; // Lock rank (0-based: 0=L1..5=L6) applied to new RPPs; null = None (default)
+  let rppSnapToNearestSegment = true; // Snap new RPP navpoint to nearest segment (including non-drivable)
+  let rppAddNearestStreetName = true; // Assign street name from nearest segment or its nearest named connected segment
   let schoolZoneSpeedLimit = 20; // Default speed limit for school zones, can be customized in settings
   let schoolZoneWidth = 10; // Default width (meters) of the drawn line when creating school zones via draw line
   let mapCommentWidth = 10; // Default corridor width (meters) when creating a map comment area via draw line
@@ -563,6 +567,29 @@
     openEditAddressOnRPP = JSON.parse(localStorage.getItem('wme-poi-shortcuts-open-edit-address-rpp'));
   } catch (e) {
     openEditAddressOnRPP = false;
+  }
+  try {
+    const rawRppLock = localStorage.getItem('wme-poi-shortcuts-rpp-lock');
+    if (rawRppLock !== null && rawRppLock !== '') {
+      const storedRppLock = parseInt(rawRppLock, 10);
+      if (Number.isInteger(storedRppLock) && storedRppLock >= 0 && storedRppLock <= 5) {
+        rppLockRank = storedRppLock;
+      }
+    }
+  } catch (e) {
+    rppLockRank = null;
+  }
+  try {
+    const storedRppSnap = localStorage.getItem('wme-poi-shortcuts-rpp-snap-nearest');
+    if (storedRppSnap !== null) rppSnapToNearestSegment = storedRppSnap !== 'false';
+  } catch (e) {
+    rppSnapToNearestSegment = true;
+  }
+  try {
+    const storedRppStreet = localStorage.getItem('wme-poi-shortcuts-rpp-add-nearest-street');
+    if (storedRppStreet !== null) rppAddNearestStreetName = storedRppStreet !== 'false';
+  } catch (e) {
+    rppAddNearestStreetName = true;
   }
   try {
     const storedSpeedLimit = parseInt(localStorage.getItem('wme-poi-shortcuts-school-zone-speed-limit'), 10);
@@ -1237,6 +1264,24 @@
     html += '</select>';
     return html;
   }
+  /**
+   * Lock dropdown for new Residential Point Places (RPP). Values are '' (None / WME default)
+   * or 0-based lock ranks (0=L1..5=L6), clamped to the editor's own rank.
+   * @returns {string} HTML for the select element.
+   */
+  function buildRppLockDropdown() {
+    const maxRank = _getMaxAllowedLockRank();
+    const selectedRank = (rppLockRank !== null && !isNaN(rppLockRank))
+      ? Math.min(Math.max(rppLockRank, 0), maxRank)
+      : null;
+    let html = `<select id="_selRppLock" title="Auto-lock level for new RPPs">`;
+    html += `<option value=""${selectedRank === null ? ' selected' : ''}>None (default)</option>`;
+    for (let i = 0; i <= maxRank; i++) {
+      html += `<option value="${i}"${i === selectedRank ? ' selected' : ''}>L${i + 1}</option>`;
+    }
+    html += '</select>';
+    return html;
+  }
   function buildGeometryTypeDropdown(itemNumber) {
     // Dropdown for geometry type: Point or Area
     return `<select id="poiGeom${itemNumber}" title="Geometry type">
@@ -1406,11 +1451,6 @@
     </div>
     <div class="wme-poi-setting">
       <label>
-        <input type="checkbox" id="_cbOpenEditAddressRPP" ${openEditAddressOnRPP ? 'checked' : ''} /> Open edit address when RPP selected
-      </label>
-    </div>
-    <div class="wme-poi-setting">
-      <label>
         <input type="checkbox" id="_cbEnablePOITranslate" ${poiTranslationActive ? 'checked' : ''} /> Show Translate button for POI names
       </label>
     </div>
@@ -1432,6 +1472,28 @@
       <span class="wme-poi-sub-label">Gemini API Key:</span>
       <input type="text" id="_inputGeminiApiKey" placeholder="paste key" style="-webkit-text-security: disc;" />
       <a class="wme-poi-link" href="https://aistudio.google.com/api-keys" target="_blank" rel="noopener noreferrer" title="Get a free Gemini API key from Google AI Studio (opens in a new tab)">Get API</a>
+    </div>
+    <div class="wme-poi-box">
+      <div class="wme-poi-box-title">Residential (RPP)</div>
+      <div class="wme-poi-box-row">
+        <span class="wme-poi-sub-label">Auto-lock:</span>
+        ${buildRppLockDropdown()}
+      </div>
+      <div class="wme-poi-setting" style="margin:6px 0 0;">
+        <label>
+          <input type="checkbox" id="_cbRppSnapNearest" ${rppSnapToNearestSegment ? 'checked' : ''} /> Snap to nearest segment
+        </label>
+      </div>
+      <div class="wme-poi-setting" style="margin:4px 0 0;">
+        <label>
+          <input type="checkbox" id="_cbRppAddNearestStreet" ${rppAddNearestStreetName ? 'checked' : ''} /> Add nearest street name
+        </label>
+      </div>
+      <div class="wme-poi-setting" style="margin:4px 0 0;">
+        <label>
+          <input type="checkbox" id="_cbOpenEditAddressRPP" ${openEditAddressOnRPP ? 'checked' : ''} /> Open edit address when RPP selected
+        </label>
+      </div>
     </div>
     <div class="wme-poi-box">
       <div class="wme-poi-box-title">School Zone</div>
@@ -5418,6 +5480,8 @@
     { id: 'WMEPOI_mapcomment-area', description: 'Create Map Comment Area', settingsKey: 'MapCommentAreaShortcut', callback: _buildMapCommentCallback('polygon') },
     { id: 'WMEPOI_mapcomment-area-line', description: 'Create Map Comment Area using Drawline', settingsKey: 'MapCommentAreaLineShortcut', callback: _buildMapCommentCallback('line') },
     // Utility shortcuts
+    { id: 'WMEPOI_add-rpp', description: 'Add Residential Point Place (RPP)', settingsKey: 'AddRPPShortcut', callback: safeAsync(function () { return addRppFromShortcut(wmeSDK); }) },
+    { id: 'WMEPOI_snap-navpoint', description: 'Snap Selected Venue Navpoint to Nearest Segment', settingsKey: 'SnapNavPointShortcut', callback: safeAsync(function () { return snapSelectedVenueNavPoint(wmeSDK); }) },
     { id: 'WMEPOI_convert-other-to-residential', description: 'Convert OTHER to Residential (Copy Name to House Number)', settingsKey: 'ConvertOtherShortcut', callback: safeAsync(function () { return convertOtherToResidential(wmeSDK); }) },
     { id: 'WMEPOI_toggle-gle', description: 'Toggle Google Link Enhancer', settingsKey: 'ToggleGLEShortcut', callback: toggleGleFromShortcut },
     { id: 'WMEPOI_speedbump-to-crosswalk', description: 'Replace Speed Bump with Raised Crossing', settingsKey: 'SpeedBumpToCrosswalkShortcut', callback: safeAsync(replaceSpeedBumpWithRaisedCrosswalk) },
@@ -5674,6 +5738,8 @@
     return false;
   }
 
+  let _skipNextAutoEditAddressVenueId = null;
+
   /**
    * Clicks the edit address button for residential venues when the setting is enabled
    *
@@ -5691,6 +5757,10 @@
         return;
       }
       const venueId = selection.ids[0];
+      if (_skipNextAutoEditAddressVenueId && String(venueId) === _skipNextAutoEditAddressVenueId) {
+        _skipNextAutoEditAddressVenueId = null;
+        return;
+      }
       const venue = await wmeSDK.DataModel.Venues.getById({ venueId });
       if (!venue) {
         Logger.warn('Venue not found');
@@ -5735,6 +5805,672 @@
       }
     } catch (error) {
       Logger.error('Error in handleEditAddressForRPP:', error);
+    }
+  }
+
+  /**
+   * Ensures the Places layer and Residential Places sub-layer are visible so newly
+   * created RPPs are immediately visible and selectable.
+   */
+  async function ensureResidentialPlacesLayerVisible() {
+    try {
+      let placesVisible = false;
+      try {
+        placesVisible = await wmeSDK.LayerSwitcher.getWMELayerVisibility({ layerName: 'places' });
+      } catch (e) {
+        Logger.warn('Could not read places layer visibility:', e);
+      }
+      if (!placesVisible) {
+        await wmeSDK.LayerSwitcher.setWMELayerVisibility({ layerName: 'places', isVisible: true });
+      }
+      const residentialCheckbox = document.getElementById('layer-switcher-item_residential_places');
+      if (residentialCheckbox && !residentialCheckbox.checked) {
+        residentialCheckbox.click();
+      }
+    } catch (e) {
+      Logger.warn('Could not ensure Residential Places layer visibility:', e);
+    }
+  }
+
+  /**
+   * Finds the nearest segment and snapped navigation point across ALL loaded segments
+   * (including non-drivable segments such as footpaths/trails) using Turf.js.
+   *
+   * @param {Object} pointGeometry - GeoJSON Point geometry
+   * @param {Array} [preloadedSegments] - Optional preloaded array of segments
+   * @returns {Promise<{ segment: Object|null, navPoint: Object|null, allSegments: Array }>}
+   */
+  async function findNearestSegmentAndNavPoint(pointGeometry, preloadedSegments) {
+    const allSegments = Array.isArray(preloadedSegments)
+      ? preloadedSegments
+      : ((await wmeSDK.DataModel.Segments.getAll()) || []);
+    let bestSegment = null;
+    let bestPoint = null;
+    let bestDist = Infinity;
+
+    for (const seg of allSegments) {
+      if (!seg || !seg.geometry) continue;
+      try {
+        const snapped = turf.nearestPointOnLine(seg.geometry, pointGeometry);
+        const dist = snapped && snapped.properties ? snapped.properties.dist : undefined;
+        if (snapped && snapped.geometry && typeof dist === 'number' && dist < bestDist) {
+          bestDist = dist;
+          bestSegment = seg;
+          bestPoint = snapped.geometry;
+        }
+      } catch (e) { /* skip segments with unsupported geometry */ }
+    }
+
+    return { segment: bestSegment, navPoint: bestPoint, allSegments };
+  }
+
+  /**
+   * Looks up a street by ID and returns it only if it has a non-empty street name.
+   *
+   * @param {number|null|undefined} streetId
+   * @returns {Promise<Object|null>}
+   */
+  async function _getNamedStreet(streetId) {
+    if (streetId === null || streetId === undefined) return null;
+    try {
+      const street = await wmeSDK.DataModel.Streets.getById({ streetId });
+      if (street && !street.isEmpty && street.name && street.name.trim() !== '') {
+        return street;
+      }
+    } catch (e) {
+      Logger.warn('Failed to fetch street ' + streetId + ':', e);
+    }
+    return null;
+  }
+
+  /**
+   * Resolves a named street for an RPP snapped to `snappedSegment`:
+   * 1. Uses `snappedSegment.primaryStreetId` if it has a non-empty street name.
+   * 2. Otherwise checks segments directly connected to `snappedSegment` (sharing
+   *    `fromNodeId` or `toNodeId`), ordered by distance to `pointGeometry`, and
+   *    returns the nearest connected segment's primary street if named.
+   *
+   * @param {Object} snappedSegment
+   * @param {Object} pointGeometry - GeoJSON Point
+   * @param {Array} allSegments
+   * @returns {Promise<{ streetId: number, streetName: string, fromConnected: boolean }|null>}
+   */
+  async function resolveStreetForSnappedSegment(snappedSegment, pointGeometry, allSegments) {
+    if (!snappedSegment) return null;
+
+    const ownStreet = await _getNamedStreet(snappedSegment.primaryStreetId);
+    if (ownStreet) {
+      return { streetId: snappedSegment.primaryStreetId, streetName: ownStreet.name, fromConnected: false };
+    }
+
+    const nodeIds = new Set();
+    if (snappedSegment.fromNodeId !== null && snappedSegment.fromNodeId !== undefined) {
+      nodeIds.add(snappedSegment.fromNodeId);
+    }
+    if (snappedSegment.toNodeId !== null && snappedSegment.toNodeId !== undefined) {
+      nodeIds.add(snappedSegment.toNodeId);
+    }
+    if (nodeIds.size === 0 || !Array.isArray(allSegments)) return null;
+
+    const connectedCandidates = [];
+    for (const seg of allSegments) {
+      if (!seg || seg.id === snappedSegment.id || !seg.geometry) continue;
+      if (nodeIds.has(seg.fromNodeId) || nodeIds.has(seg.toNodeId)) {
+        let dist = Infinity;
+        try {
+          dist = turf.pointToLineDistance(pointGeometry, seg.geometry);
+        } catch (e) { /* keep Infinity */ }
+        connectedCandidates.push({ seg, dist });
+      }
+    }
+
+    connectedCandidates.sort((a, b) => a.dist - b.dist);
+
+    for (const { seg } of connectedCandidates) {
+      const connectedStreet = await _getNamedStreet(seg.primaryStreetId);
+      if (connectedStreet) {
+        return { streetId: seg.primaryStreetId, streetName: connectedStreet.name, fromConnected: true };
+      }
+    }
+
+    return null;
+  }
+
+  let _activeRppInlineCleanup = null;
+
+  /**
+   * Injects styles once for the inline on-map RPP house number input pill.
+   */
+  function _injectRppInlineHnStyles() {
+    injectCSSWithID(
+      'wme-poi-rpp-inline-hn-style',
+      `
+      .wme-poi-rpp-hn-anchor {
+        position: absolute;
+        z-index: 9999;
+        pointer-events: none;
+        user-select: none;
+      }
+      .wme-poi-rpp-hn-dot {
+        position: absolute;
+        left: 0;
+        top: 0;
+        width: 14px;
+        height: 14px;
+        border-radius: 50%;
+        background: #38b6ff;
+        border: 3px solid #ffffff;
+        box-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
+        transform: translate(-50%, -50%);
+      }
+      .wme-poi-rpp-hn-wrap {
+        position: absolute;
+        left: 10px;
+        top: -17px;
+        display: flex;
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 3px;
+        pointer-events: auto;
+      }
+      .wme-poi-rpp-hn-row {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+      }
+      .wme-poi-rpp-hn-pill {
+        display: inline-flex;
+        align-items: center;
+        background-color: #07ff00 !important;
+        border: 3px solid #a8201a;
+        border-radius: 15px;
+        padding: 0;
+        box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
+      }
+      input[type="text"].wme-poi-rpp-hn-input {
+        width: 56px;
+        min-width: 50px;
+        max-width: 140px;
+        height: auto !important;
+        border: none !important;
+        border-radius: 15px !important;
+        outline: none !important;
+        background-color: #07ff00 !important;
+        color: rgb(61, 61, 61) !important;
+        font-size: 13px !important;
+        font-weight: bold !important;
+        text-align: center;
+        line-height: 1.3 !important;
+        padding: var(--space-xxs-always, 4px) !important;
+        margin: 0 !important;
+        box-shadow: none !important;
+        cursor: text;
+      }
+      [wz-theme="dark"] input[type="text"].wme-poi-rpp-hn-input {
+        background-color: #07ff00 !important;
+        color: rgb(0, 0, 0) !important;
+      }
+      input[type="text"].wme-poi-rpp-hn-input::placeholder {
+        color: rgba(61, 61, 61, 0.55);
+        font-weight: bold;
+      }
+      [wz-theme="dark"] input[type="text"].wme-poi-rpp-hn-input::placeholder {
+        color: rgba(0, 0, 0, 0.55);
+      }
+      .wme-poi-rpp-hn-cancel {
+        width: 26px;
+        height: 26px;
+        border-radius: 50%;
+        border: 2px solid #ffffff;
+        background: #a8201a;
+        color: #ffffff;
+        font-size: 15px;
+        font-weight: 700;
+        line-height: 1;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        cursor: pointer;
+        padding: 0;
+        box-shadow: 0 2px 5px rgba(0, 0, 0, 0.45);
+      }
+      .wme-poi-rpp-hn-cancel:hover {
+        background: #c92a22;
+      }
+      .wme-poi-rpp-hn-street {
+        font-size: 10px;
+        font-weight: 600;
+        padding: 2px 6px;
+        border-radius: 4px;
+        background: rgba(0, 0, 0, 0.78);
+        color: #ffffff;
+        white-space: nowrap;
+        box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+      }
+      @keyframes wme-poi-rpp-hn-shake {
+        0%, 100% { transform: translateX(0); }
+        25% { transform: translateX(-4px); }
+        75% { transform: translateX(4px); }
+      }
+      .wme-poi-rpp-hn-shake {
+        animation: wme-poi-rpp-hn-shake 0.18s ease-in-out 2;
+      }
+      `
+    );
+  }
+
+  /**
+   * Converts a GeoJSON Point to pixel coordinates relative to the map viewport using WME SDK.
+   *
+   * @param {Object} wmeSDK
+   * @param {Object} pointGeometry - GeoJSON Point
+   * @param {HTMLElement} hostEl
+   * @returns {Promise<{ x: number, y: number }>}
+   */
+  async function _lonLatToMapPixel(wmeSDK, pointGeometry, hostEl) {
+    const coords = pointGeometry && Array.isArray(pointGeometry.coordinates) ? pointGeometry.coordinates : null;
+    if (coords && coords.length >= 2 && wmeSDK && wmeSDK.Map && typeof wmeSDK.Map.getMapPixelFromLonLat === 'function') {
+      const lon = coords[0];
+      const lat = coords[1];
+      try {
+        const px = await wmeSDK.Map.getMapPixelFromLonLat({ lonLat: { lon, lat } });
+        if (px && typeof px.x === 'number' && typeof px.y === 'number') {
+          return px;
+        }
+      } catch (e) {
+        try {
+          const px2 = await wmeSDK.Map.getMapPixelFromLonLat({ lon, lat });
+          if (px2 && typeof px2.x === 'number' && typeof px2.y === 'number') {
+            return px2;
+          }
+        } catch (e2) { /* fallback below */ }
+      }
+    }
+    const rect = hostEl ? hostEl.getBoundingClientRect() : { width: window.innerWidth, height: window.innerHeight };
+    return { x: Math.round(rect.width / 2), y: Math.round(rect.height / 2) };
+  }
+
+  /**
+   * Displays a native-HN-style inline input pill right at the clicked map location.
+   * Resolves to the trimmed house number on Enter (non-empty), or null on Esc / × cancel.
+   *
+   * @param {Object} wmeSDK
+   * @param {Object} pointGeometry - GeoJSON Point
+   * @param {string|null} [previewStreetName] - Optional street name preview
+   * @returns {Promise<string|null>}
+   */
+  async function promptInlineRppHouseNumber(wmeSDK, pointGeometry, previewStreetName) {
+    if (_activeRppInlineCleanup) {
+      _activeRppInlineCleanup(null);
+    }
+    _injectRppInlineHnStyles();
+
+    let hostEl = null;
+    try {
+      if (wmeSDK && wmeSDK.Map && typeof wmeSDK.Map.getMapViewportElement === 'function') {
+        hostEl = await wmeSDK.Map.getMapViewportElement();
+      }
+    } catch (e) { /* fallback below */ }
+    if (!hostEl) {
+      hostEl = document.getElementById('WazeMap') || document.body;
+    }
+
+    const initialPx = await _lonLatToMapPixel(wmeSDK, pointGeometry, hostEl);
+
+    return new Promise((resolve) => {
+      const anchor = document.createElement('div');
+      anchor.className = 'wme-poi-rpp-hn-anchor';
+      anchor.style.left = `${initialPx.x}px`;
+      anchor.style.top = `${initialPx.y}px`;
+
+      const dot = document.createElement('div');
+      dot.className = 'wme-poi-rpp-hn-dot';
+      anchor.appendChild(dot);
+
+      const wrap = document.createElement('div');
+      wrap.className = 'wme-poi-rpp-hn-wrap';
+
+      const row = document.createElement('div');
+      row.className = 'wme-poi-rpp-hn-row';
+
+      const pill = document.createElement('div');
+      pill.className = 'wme-poi-rpp-hn-pill';
+
+      const input = document.createElement('input');
+      input.type = 'text';
+      input.className = 'wme-poi-rpp-hn-input';
+      input.size = 3;
+      input.dir = 'auto';
+      input.placeholder = 'None';
+      input.autocomplete = 'off';
+      input.spellcheck = false;
+      input.setAttribute('aria-label', 'House number');
+      pill.appendChild(input);
+
+      const cancelBtn = document.createElement('button');
+      cancelBtn.type = 'button';
+      cancelBtn.className = 'wme-poi-rpp-hn-cancel';
+      cancelBtn.title = 'Cancel (Esc)';
+      cancelBtn.textContent = '×';
+
+      row.appendChild(pill);
+      row.appendChild(cancelBtn);
+      wrap.appendChild(row);
+
+      if (previewStreetName) {
+        const streetBadge = document.createElement('div');
+        streetBadge.className = 'wme-poi-rpp-hn-street';
+        streetBadge.textContent = previewStreetName;
+        wrap.appendChild(streetBadge);
+      }
+
+      anchor.appendChild(wrap);
+      hostEl.appendChild(anchor);
+
+      let settled = false;
+      const updatePosition = safeAsync(async () => {
+        if (settled) return;
+        const px = await _lonLatToMapPixel(wmeSDK, pointGeometry, hostEl);
+        if (!settled) {
+          anchor.style.left = `${px.x}px`;
+          anchor.style.top = `${px.y}px`;
+        }
+      });
+
+      let offMapMove = null;
+      try {
+        offMapMove = wmeSDK.Events.on({
+          eventName: 'wme-map-move',
+          eventHandler: updatePosition,
+        });
+      } catch (e) { /* ignore */ }
+
+      const cleanup = (result) => {
+        if (settled) return;
+        settled = true;
+        _activeRppInlineCleanup = null;
+        if (typeof offMapMove === 'function') {
+          try { offMapMove(); } catch (e) {}
+        } else {
+          try {
+            wmeSDK.Events.off({ eventName: 'wme-map-move', eventHandler: updatePosition });
+          } catch (e) {}
+        }
+        anchor.remove();
+        resolve(result);
+      };
+      _activeRppInlineCleanup = cleanup;
+
+      // Auto-grow input width slightly for longer slash/hyphenated house numbers
+      const adjustWidth = () => {
+        const len = Math.max(4, input.value.length + 1);
+        input.style.width = `${Math.min(140, Math.max(50, len * 10))}px`;
+      };
+      input.addEventListener('input', adjustWidth);
+
+      const stopBubble = (e) => {
+        e.stopPropagation();
+      };
+      input.addEventListener('keyup', stopBubble);
+      input.addEventListener('keypress', stopBubble);
+      wrap.addEventListener('mousedown', stopBubble);
+      wrap.addEventListener('click', stopBubble);
+
+      input.addEventListener('keydown', (e) => {
+        e.stopPropagation();
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          const val = input.value.trim();
+          if (!val) {
+            pill.classList.remove('wme-poi-rpp-hn-shake');
+            void pill.offsetWidth;
+            pill.classList.add('wme-poi-rpp-hn-shake');
+            input.focus();
+            return;
+          }
+          cleanup(val);
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          cleanup(null);
+        }
+      });
+
+      cancelBtn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        cleanup(null);
+      });
+
+      // Focus immediately on next frame so the user can type right away
+      requestAnimationFrame(() => {
+        if (!settled) {
+          input.focus();
+        }
+      });
+    });
+  }
+
+  /**
+   * Shortcut handler: draws a point on the map, shows a native-HN-style inline house number
+   * input right at the clicked location, and on Enter creates a Residential Point Place (RPP)
+   * with the entered house number, optional street name (from snapped segment or nearest named
+   * connected segment), optional nearest-segment navpoint snap (including non-drivable), and
+   * optional auto-lock rank.
+   *
+   * @param {Object} wmeSDK - The WME SDK instance
+   */
+  async function addRppFromShortcut(wmeSDK) {
+    try {
+      await ensureResidentialPlacesLayerVisible();
+      const lockLevelLabel = (rppLockRank !== null && !isNaN(rppLockRank) && rppLockRank >= 0)
+        ? `L${rppLockRank + 1}`
+        : 'Default';
+      try {
+        WazeToastr.Alerts.info('POI Shortcut', `Click on the map to add <b>Residential Point Place (RPP)</b><br>Lock Level: <b>${lockLevelLabel}</b>`, false, false, 2500);
+      } catch (e) {
+        Logger.warn('WazeToastr.Alerts.info failed:', e);
+      }
+
+      let geometry;
+      try {
+        geometry = await wmeSDK.Map.drawPoint();
+      } catch (drawErr) {
+        if (drawErr && drawErr.name === 'InvalidStateError') {
+          Logger.info('RPP drawing was cancelled by the user.');
+          return;
+        }
+        throw drawErr;
+      }
+
+      // Pre-resolve nearest segment, navpoint, and street name before showing the inline HN input
+      let nearestSegment = null;
+      let navPoint = null;
+      let allSegments = [];
+      let resolvedStreet = null;
+      if (rppSnapToNearestSegment || rppAddNearestStreetName) {
+        const nearest = await findNearestSegmentAndNavPoint(geometry);
+        nearestSegment = nearest.segment;
+        navPoint = nearest.navPoint;
+        allSegments = nearest.allSegments;
+        if (rppAddNearestStreetName) {
+          resolvedStreet = await resolveStreetForSnappedSegment(nearestSegment, geometry, allSegments);
+        }
+      }
+
+      // Prompt for house number inline at the clicked map location
+      const houseNumber = await promptInlineRppHouseNumber(
+        wmeSDK,
+        geometry,
+        resolvedStreet ? resolvedStreet.streetName : null
+      );
+      if (!houseNumber) {
+        Logger.info('RPP creation cancelled at house number input.');
+        return;
+      }
+
+      const venueId = String(await wmeSDK.DataModel.Venues.addVenue({
+        category: 'RESIDENTIAL',
+        geometry,
+      }));
+
+      const createdVenue = await wmeSDK.DataModel.Venues.getById({ venueId });
+      if (createdVenue && !createdVenue.isResidential) {
+        await wmeSDK.DataModel.Venues.updateVenueIsResidential({
+          venueId,
+          isResidential: true,
+        });
+      }
+
+      // Assign house number (and street name if resolved & enabled)
+      try {
+        const addressData = { houseNumber };
+        if (rppAddNearestStreetName && resolvedStreet && resolvedStreet.streetId) {
+          addressData.streetId = resolvedStreet.streetId;
+        }
+        await wmeSDK.DataModel.Venues.updateAddress({
+          venueId,
+          addressData,
+        });
+      } catch (addrErr) {
+        Logger.warn('Could not update address on new RPP:', addrErr);
+      }
+
+      // Snap navigation point to nearest segment (including non-drivable)
+      let navSnapped = false;
+      if (rppSnapToNearestSegment && navPoint) {
+        try {
+          await wmeSDK.DataModel.Venues.replaceNavigationPoints({
+            venueId,
+            navigationPoints: [{
+              point: navPoint,
+              isEntry: true,
+              isExit: true,
+              isPrimary: true,
+              name: '',
+            }],
+          });
+          navSnapped = true;
+        } catch (navErr) {
+          Logger.warn('Could not snap RPP navigation point:', navErr);
+        }
+      }
+
+      // Apply configured lock rank, clamped to editor's own rank
+      if (rppLockRank !== null && !isNaN(rppLockRank) && rppLockRank >= 0) {
+        try {
+          const userInfo = await wmeSDK.State.getUserInfo();
+          const maxRank = typeof userInfo?.rank === 'number' ? userInfo.rank : rppLockRank;
+          const targetRank = Math.min(rppLockRank, maxRank);
+          await wmeSDK.DataModel.Venues.updateVenue({
+            venueId,
+            lockRank: targetRank,
+          });
+        } catch (lockErr) {
+          Logger.warn('Could not apply lock rank to new RPP:', lockErr);
+        }
+      }
+
+      // Select the newly created RPP (skip auto-opening Edit Address since HN is already set)
+      _skipNextAutoEditAddressVenueId = venueId;
+      await wmeSDK.Editing.setSelection({
+        selection: {
+          ids: [venueId],
+          objectType: 'venue',
+        },
+      });
+
+      const details = [`HN "${houseNumber}"`];
+      if (navSnapped) details.push('navpoint snapped');
+      if (resolvedStreet) {
+        details.push(resolvedStreet.fromConnected
+          ? `street "${resolvedStreet.streetName}" (from connected segment)`
+          : `street "${resolvedStreet.streetName}"`);
+      }
+      try {
+        WazeToastr.Alerts.info(
+          'POI Shortcut',
+          `RPP created (${details.join(', ')}).`,
+          false,
+          false,
+          2500
+        );
+      } catch (e) {
+        Logger.warn('WazeToastr.Alerts.info failed:', e);
+      }
+    } catch (error) {
+      Logger.error('Error in addRppFromShortcut:', error);
+      try {
+        WazeToastr.Alerts.error('POI Shortcut', 'Failed to add RPP: ' + (error?.message || error), false, false, 3000);
+      } catch (e) {
+        Logger.warn('WazeToastr.Alerts.error failed:', e);
+      }
+    }
+  }
+
+  /**
+   * Shortcut handler: snaps the navigation point of the currently selected venue/RPP
+   * to the nearest point across all loaded segments (including non-drivable segments).
+   *
+   * @param {Object} wmeSDK - The WME SDK instance
+   */
+  async function snapSelectedVenueNavPoint(wmeSDK) {
+    try {
+      const venue = await getSelectedVenue(wmeSDK);
+      if (!venue) return;
+
+      let refPoint = null;
+      if (venue.geometry && venue.geometry.type === 'Point') {
+        refPoint = venue.geometry;
+      } else if (venue.geometry) {
+        try {
+          refPoint = turf.centerOfMass(venue.geometry).geometry;
+        } catch (e) {
+          Logger.warn('Could not compute center of mass for venue geometry:', e);
+        }
+      }
+
+      if (!refPoint) {
+        try {
+          WazeToastr.Alerts.warning('POI Shortcut', 'Could not determine venue position for navpoint snapping.', false, false, 3000);
+        } catch (e) {
+          Logger.warn('WazeToastr.Alerts.warning failed:', e);
+        }
+        return;
+      }
+
+      const { navPoint } = await findNearestSegmentAndNavPoint(refPoint);
+      if (!navPoint) {
+        try {
+          WazeToastr.Alerts.warning('POI Shortcut', 'No nearby segment found to snap navigation point.', false, false, 3000);
+        } catch (e) {
+          Logger.warn('WazeToastr.Alerts.warning failed:', e);
+        }
+        return;
+      }
+
+      await wmeSDK.DataModel.Venues.replaceNavigationPoints({
+        venueId: String(venue.id),
+        navigationPoints: [{
+          point: navPoint,
+          isEntry: true,
+          isExit: true,
+          isPrimary: true,
+          name: '',
+        }],
+      });
+
+      try {
+        WazeToastr.Alerts.info('POI Shortcut', 'Navigation point snapped to nearest segment.', false, false, 2000);
+      } catch (e) {
+        Logger.warn('WazeToastr.Alerts.info failed:', e);
+      }
+    } catch (error) {
+      Logger.error('Error in snapSelectedVenueNavPoint:', error);
+      try {
+        WazeToastr.Alerts.error('POI Shortcut', 'Failed to snap navigation point: ' + (error?.message || error), false, false, 3000);
+      } catch (e) {
+        Logger.warn('WazeToastr.Alerts.error failed:', e);
+      }
     }
   }
 
@@ -5954,6 +6690,7 @@
     // every reload. Same for the GLE toggle added below.
     MapCommentAreaShortcut: null, MapCommentAreaLineShortcut: null, ToggleGLEShortcut: null,
     SpeedBumpToCrosswalkShortcut: null, MergeToLaneEndingShortcut: null,
+    AddRPPShortcut: null, SnapNavPointShortcut: null,
   };
 
   function loadShortcutSettings(firstCall) {
@@ -8341,6 +9078,55 @@ Text: "${text}"`;
           });
         }
 
+        // Add event listener for RPP Snap to nearest segment checkbox
+        const cbRppSnapNearest = document.getElementById('_cbRppSnapNearest');
+        if (cbRppSnapNearest) {
+          cbRppSnapNearest.checked = !!rppSnapToNearestSegment;
+          cbRppSnapNearest.addEventListener('change', function () {
+            rppSnapToNearestSegment = this.checked;
+            localStorage.setItem('wme-poi-shortcuts-rpp-snap-nearest', JSON.stringify(this.checked));
+            Logger.info(`RPP snap to nearest segment ${this.checked ? 'enabled' : 'disabled'}`);
+          });
+        }
+
+        // Add event listener for RPP Add nearest street name checkbox
+        const cbRppAddNearestStreet = document.getElementById('_cbRppAddNearestStreet');
+        if (cbRppAddNearestStreet) {
+          cbRppAddNearestStreet.checked = !!rppAddNearestStreetName;
+          cbRppAddNearestStreet.addEventListener('change', function () {
+            rppAddNearestStreetName = this.checked;
+            localStorage.setItem('wme-poi-shortcuts-rpp-add-nearest-street', JSON.stringify(this.checked));
+            Logger.info(`RPP add nearest street name ${this.checked ? 'enabled' : 'disabled'}`);
+          });
+        }
+
+        // Add event listener for RPP Lock dropdown
+        const selRppLock = document.getElementById('_selRppLock');
+        if (selRppLock) {
+          selRppLock.value = (rppLockRank !== null && !isNaN(rppLockRank))
+            ? String(Math.min(Math.max(rppLockRank, 0), _getMaxAllowedLockRank()))
+            : '';
+          selRppLock.addEventListener('change', function () {
+            if (this.value === '') {
+              rppLockRank = null;
+              localStorage.setItem('wme-poi-shortcuts-rpp-lock', '');
+              Logger.info('RPP auto-lock set to None (default)');
+              return;
+            }
+            const newLock = parseInt(this.value, 10);
+            if (!isNaN(newLock) && newLock >= 0 && newLock <= _getMaxAllowedLockRank()) {
+              rppLockRank = newLock;
+              localStorage.setItem('wme-poi-shortcuts-rpp-lock', newLock.toString());
+              Logger.info(`RPP auto-lock level set to L${newLock + 1}`);
+            } else {
+              this.value = (rppLockRank !== null && !isNaN(rppLockRank))
+                ? String(Math.min(Math.max(rppLockRank, 0), _getMaxAllowedLockRank()))
+                : '';
+              Logger.warn('Invalid RPP lock level.');
+            }
+          });
+        }
+
         // Add event listener for School Zone Speed Limit input
         const inputSchoolZoneSpeedLimit = document.getElementById('_inputSchoolZoneSpeedLimit');
         if (inputSchoolZoneSpeedLimit) {
@@ -8652,6 +9438,10 @@ Text: "${text}"`;
   Logger.info(`${scriptName} initialized.`);
 
   /******************************************Changelogs***********************************************************
+  2026.12.29.003
+    + Added <b>Add Residential Point Place (RPP)</b> shortcut with a native-HN-style inline on-map house number input right at the clicked point: type the HN and press <b>Enter</b> to create the RPP with the house number, optionally snap its navigation point to the nearest segment (including non-drivable segments) via Turf.js, inherit the street name from the snapped segment or its nearest named connected segment, and apply configurable RPP auto-lock (<code>None</code> / <code>L1</code>–<code>L6</code>); press <b>Esc</b> or click <b>×</b> to cancel without creating an RPP<br>
+    + Added <b>Snap Selected Venue Navpoint to Nearest Segment</b> shortcut to snap any selected venue/RPP's navigation point to the nearest segment (including non-drivable segments)<br>
+    + Added a <b>Residential (RPP)</b> settings box in the sidebar tab with <b>Auto-lock</b>, <b>Snap to nearest segment</b>, <b>Add nearest street name</b>, and <b>Open edit address when RPP selected</b> options<br><br>
   2026.12.11.004
     + Fixed <b>School Zone</b> creation in WME Beta (v2.385+) where the updated draw menu broke <code>wme-sdk-plus</code> initialization, and avoided the deprecated sync-mode SDK warning<br>
     + Fixed <b>School Zone</b> schedule application to properly link community schedules by creating a zone-specific schedule before assigning it<br>
