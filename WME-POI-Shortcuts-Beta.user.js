@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            WME POI Shortcuts Beta
 // @namespace       https://greasyfork.org/users/1087400
-// @version         2026.12.29.003
+// @version         2026.12.29.004
 // @description     Various UI changes to make editing faster and easier.
 // @author          kid4rm90s & copilot
 // @include         /^https:\/\/(www|beta)\.waze\.com\/(?!user\/)(.{2,6}\/)?editor\/?.*$/
@@ -5865,72 +5865,131 @@
   }
 
   /**
-   * Looks up a street by ID and returns it only if it has a non-empty street name.
-   *
-   * @param {number|null|undefined} streetId
-   * @returns {Promise<Object|null>}
-   */
-  async function _getNamedStreet(streetId) {
-    if (streetId === null || streetId === undefined) return null;
-    try {
-      const street = await wmeSDK.DataModel.Streets.getById({ streetId });
-      if (street && !street.isEmpty && street.name && street.name.trim() !== '') {
-        return street;
-      }
-    } catch (e) {
-      Logger.warn('Failed to fetch street ' + streetId + ':', e);
-    }
-    return null;
-  }
-
-  /**
    * Resolves a named street for an RPP snapped to `snappedSegment`:
-   * 1. Uses `snappedSegment.primaryStreetId` if it has a non-empty street name.
-   * 2. Otherwise checks segments directly connected to `snappedSegment` (sharing
-   *    `fromNodeId` or `toNodeId`), ordered by distance to `pointGeometry`, and
-   *    returns the nearest connected segment's primary street if named.
+   * 1. Uses `snappedSegment`'s own primary (or alternate) street if named.
+   * 2. Walks connected segments via shared `fromNodeId`/`toNodeId` (BFS up to 6 hops,
+   *    ordered by distance to `pointGeometry` at each hop) and uses the nearest
+   *    connected segment that has a non-empty street name.
+   * 3. Falls back to the nearest named segment in `allSegments` (handles isolated /
+   *    unsnapped footpaths or pedestrian paths that don't share a node with a road).
    *
    * @param {Object} snappedSegment
    * @param {Object} pointGeometry - GeoJSON Point
    * @param {Array} allSegments
-   * @returns {Promise<{ streetId: number, streetName: string, fromConnected: boolean }|null>}
+   * @returns {Promise<{ streetId: number, streetName: string, source: 'snapped'|'connected'|'nearest' }|null>}
    */
   async function resolveStreetForSnappedSegment(snappedSegment, pointGeometry, allSegments) {
-    if (!snappedSegment) return null;
+    if (!snappedSegment && (!Array.isArray(allSegments) || allSegments.length === 0)) return null;
 
-    const ownStreet = await _getNamedStreet(snappedSegment.primaryStreetId);
+    // Fetch all loaded streets once into a fast id -> name lookup map
+    const namedStreets = new Map();
+    try {
+      const allStreets = (await wmeSDK.DataModel.Streets.getAll()) || [];
+      for (const st of allStreets) {
+        if (st && typeof st.name === 'string' && st.name.trim() !== '') {
+          namedStreets.set(st.id, st.name.trim());
+        }
+      }
+    } catch (e) {
+      Logger.warn('Failed to fetch streets list:', e);
+    }
+
+    const getNamedStreetFromSegment = (seg) => {
+      if (!seg) return null;
+      if (seg.primaryStreetId !== null && seg.primaryStreetId !== undefined && namedStreets.has(seg.primaryStreetId)) {
+        return { streetId: seg.primaryStreetId, streetName: namedStreets.get(seg.primaryStreetId) };
+      }
+      if (Array.isArray(seg.alternateStreetIds)) {
+        for (const altId of seg.alternateStreetIds) {
+          if (namedStreets.has(altId)) {
+            return { streetId: altId, streetName: namedStreets.get(altId) };
+          }
+        }
+      }
+      return null;
+    };
+
+    // 1. Check the snapped segment itself
+    const ownStreet = getNamedStreetFromSegment(snappedSegment);
     if (ownStreet) {
-      return { streetId: snappedSegment.primaryStreetId, streetName: ownStreet.name, fromConnected: false };
+      return { ...ownStreet, source: 'snapped' };
     }
 
-    const nodeIds = new Set();
-    if (snappedSegment.fromNodeId !== null && snappedSegment.fromNodeId !== undefined) {
-      nodeIds.add(snappedSegment.fromNodeId);
-    }
-    if (snappedSegment.toNodeId !== null && snappedSegment.toNodeId !== undefined) {
-      nodeIds.add(snappedSegment.toNodeId);
-    }
-    if (nodeIds.size === 0 || !Array.isArray(allSegments)) return null;
+    if (!Array.isArray(allSegments) || allSegments.length === 0) return null;
 
-    const connectedCandidates = [];
+    const distToPoint = (seg) => {
+      if (!seg || !seg.geometry) return Infinity;
+      try {
+        return turf.pointToLineDistance(pointGeometry, seg.geometry);
+      } catch (e) {
+        return Infinity;
+      }
+    };
+
+    // 2. BFS over connected segments (up to 6 hops) via shared endpoint nodes
+    if (snappedSegment) {
+      const nodeToSegments = new Map();
+      const addNodeSeg = (nodeId, seg) => {
+        if (nodeId === null || nodeId === undefined) return;
+        let list = nodeToSegments.get(nodeId);
+        if (!list) {
+          list = [];
+          nodeToSegments.set(nodeId, list);
+        }
+        list.push(seg);
+      };
+      for (const seg of allSegments) {
+        if (!seg) continue;
+        addNodeSeg(seg.fromNodeId, seg);
+        addNodeSeg(seg.toNodeId, seg);
+      }
+
+      const visited = new Set([snappedSegment.id]);
+      let frontier = [snappedSegment];
+      const MAX_HOPS = 6;
+
+      for (let hop = 0; hop < MAX_HOPS && frontier.length > 0; hop++) {
+        const nextMap = new Map();
+        for (const cur of frontier) {
+          for (const nodeId of [cur.fromNodeId, cur.toNodeId]) {
+            const neighbors = nodeToSegments.get(nodeId);
+            if (!neighbors) continue;
+            for (const nb of neighbors) {
+              if (!nb || visited.has(nb.id)) continue;
+              visited.add(nb.id);
+              nextMap.set(nb.id, nb);
+            }
+          }
+        }
+        if (nextMap.size === 0) break;
+
+        const nextLevel = Array.from(nextMap.values()).sort((a, b) => distToPoint(a) - distToPoint(b));
+        for (const seg of nextLevel) {
+          const found = getNamedStreetFromSegment(seg);
+          if (found) {
+            return { ...found, source: 'connected' };
+          }
+        }
+        frontier = nextLevel;
+      }
+    }
+
+    // 3. Fallback: nearest named segment anywhere in the loaded viewport
+    let bestNamedSeg = null;
+    let bestNamedInfo = null;
+    let bestDist = Infinity;
     for (const seg of allSegments) {
-      if (!seg || seg.id === snappedSegment.id || !seg.geometry) continue;
-      if (nodeIds.has(seg.fromNodeId) || nodeIds.has(seg.toNodeId)) {
-        let dist = Infinity;
-        try {
-          dist = turf.pointToLineDistance(pointGeometry, seg.geometry);
-        } catch (e) { /* keep Infinity */ }
-        connectedCandidates.push({ seg, dist });
+      const info = getNamedStreetFromSegment(seg);
+      if (!info) continue;
+      const d = distToPoint(seg);
+      if (d < bestDist) {
+        bestDist = d;
+        bestNamedSeg = seg;
+        bestNamedInfo = info;
       }
     }
-
-    connectedCandidates.sort((a, b) => a.dist - b.dist);
-
-    for (const { seg } of connectedCandidates) {
-      const connectedStreet = await _getNamedStreet(seg.primaryStreetId);
-      if (connectedStreet) {
-        return { streetId: seg.primaryStreetId, streetName: connectedStreet.name, fromConnected: true };
-      }
+    if (bestNamedSeg && bestNamedInfo) {
+      return { ...bestNamedInfo, source: 'nearest' };
     }
 
     return null;
@@ -6382,9 +6441,13 @@
       const details = [`HN "${houseNumber}"`];
       if (navSnapped) details.push('navpoint snapped');
       if (resolvedStreet) {
-        details.push(resolvedStreet.fromConnected
-          ? `street "${resolvedStreet.streetName}" (from connected segment)`
-          : `street "${resolvedStreet.streetName}"`);
+        if (resolvedStreet.source === 'connected') {
+          details.push(`street "${resolvedStreet.streetName}" (from connected segment)`);
+        } else if (resolvedStreet.source === 'nearest') {
+          details.push(`street "${resolvedStreet.streetName}" (from nearest named segment)`);
+        } else {
+          details.push(`street "${resolvedStreet.streetName}"`);
+        }
       }
       try {
         WazeToastr.Alerts.info(
