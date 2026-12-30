@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            WME POI Shortcuts Beta
 // @namespace       https://greasyfork.org/users/1087400
-// @version         2026.12.29.005
+// @version         2026.12.30.001
 // @description     Various UI changes to make editing faster and easier.
 // @author          kid4rm90s & copilot
 // @include         /^https:\/\/(www|beta)\.waze\.com\/(?!user\/)(.{2,6}\/)?editor\/?.*$/
@@ -35,9 +35,10 @@
 
   const updateMessage = `
       <strong>WHAT'S NEW :-</strong><br><br>
-      + Added <b>Add Residential Point Place (RPP)</b> shortcut: click on the map to show a native-HN-style inline house number input right at the clicked point; press <b>Enter</b> to create the RPP with the house number, optionally snap its navigation point to the nearest segment (including non-drivable segments), inherit the street name from the snapped segment or its nearest named connected segment, and apply configurable RPP auto-lock (<code>None</code> / <code>L1</code>–<code>L6</code>). Press <b>Esc</b> or click <b>×</b> to cancel without creating an RPP.<br>
+      + Added <b>Add Residential Point Place (RPP) similar to HN Pill</b> shortcut: click on the map to show a native-HN-style inline house number input right at the clicked point; press <b>Enter</b> to create the RPP with the house number, optionally snap its navigation point to the nearest segment (including non-drivable segments), inherit the street name from the snapped segment or its nearest named connected segment, and apply configurable RPP auto-lock (<code>None</code> / <code>L1</code>–<code>L6</code>). Press <b>Esc</b> or click <b>×</b> to cancel without creating an RPP.<br>
       + Added <b>Snap Selected Venue Navpoint to Nearest Segment</b> shortcut to snap any selected venue/RPP's navigation point to the nearest segment (including non-drivable segments).<br>
-      + Added a <b>Residential (RPP)</b> settings box in the sidebar tab with <b>Auto-lock</b>, <b>Snap to nearest segment</b>, <b>Add nearest street name</b>, and <b>Open edit address when RPP selected</b> options.<br><br>
+      + Added a <b>Residential (RPP)</b> settings box in the sidebar tab with <b>Auto-lock</b>, <b>Snap to nearest segment</b>, <b>Add nearest street name</b>, and <b>Open edit address when RPP selected</b> options.<br>
+      + Added support to <b>draw MTE Event polygon</b> and select it's width in the <b>Events</b> page. Just click on <b>Draw line on map</b> and draw desired shape.<br><br>
   `;
   const scriptName = GM_info.script.name;
   const scriptVersion = GM_info.script.version;
@@ -537,7 +538,7 @@
   let gleEnabled = false;
   let gleShowTempClosed = true;
   let openEditAddressOnRPP = false;
-  let rppLockRank = null; // Lock rank (0-based: 0=L1..5=L6) applied to new RPPs; null = None (default)
+  let rppLockRank = null; // Lock rank (0-based: 0=L1..5=L6) applied to new RPPs; null = None (default is L1)
   let rppSnapToNearestSegment = true; // Snap new RPP navpoint to nearest segment (including non-drivable)
   let rppAddNearestStreetName = true; // Assign street name from nearest segment or its nearest named connected segment
   let schoolZoneSpeedLimit = 20; // Default speed limit for school zones, can be customized in settings
@@ -1275,7 +1276,7 @@
       ? Math.min(Math.max(rppLockRank, 0), maxRank)
       : null;
     let html = `<select id="_selRppLock" title="Auto-lock level for new RPPs">`;
-    html += `<option value=""${selectedRank === null ? ' selected' : ''}>None (default)</option>`;
+    html += `<option value=""${selectedRank === null ? ' selected' : ''}>(default L1)</option>`;
     for (let i = 0; i <= maxRank; i++) {
       html += `<option value="${i}"${i === selectedRank ? ' selected' : ''}>L${i + 1}</option>`;
     }
@@ -5480,7 +5481,7 @@
     { id: 'WMEPOI_mapcomment-area', description: 'Create Map Comment Area', settingsKey: 'MapCommentAreaShortcut', callback: _buildMapCommentCallback('polygon') },
     { id: 'WMEPOI_mapcomment-area-line', description: 'Create Map Comment Area using Drawline', settingsKey: 'MapCommentAreaLineShortcut', callback: _buildMapCommentCallback('line') },
     // Utility shortcuts
-    { id: 'WMEPOI_add-rpp', description: 'Add Residential Point Place (RPP)', settingsKey: 'AddRPPShortcut', callback: safeAsync(function () { return addRppFromShortcut(wmeSDK); }) },
+    { id: 'WMEPOI_add-rpp', description: 'Add Residential Point Place (RPP) similar to HN Pill', settingsKey: 'AddRPPShortcut', callback: safeAsync(function () { return addRppFromShortcut(wmeSDK); }) },
     { id: 'WMEPOI_snap-navpoint', description: 'Snap Selected Venue Navpoint to Nearest Segment', settingsKey: 'SnapNavPointShortcut', callback: safeAsync(function () { return snapSelectedVenueNavPoint(wmeSDK); }) },
     { id: 'WMEPOI_convert-other-to-residential', description: 'Convert OTHER to Residential (Copy Name to House Number)', settingsKey: 'ConvertOtherShortcut', callback: safeAsync(function () { return convertOtherToResidential(wmeSDK); }) },
     { id: 'WMEPOI_toggle-gle', description: 'Toggle Google Link Enhancer', settingsKey: 'ToggleGLEShortcut', callback: toggleGleFromShortcut },
@@ -9502,7 +9503,7 @@ Text: "${text}"`;
 
   /******************************************Changelogs***********************************************************
   2026.12.29.003
-    + Added <b>Add Residential Point Place (RPP)</b> shortcut with a native-HN-style inline on-map house number input right at the clicked point: type the HN and press <b>Enter</b> to create the RPP with the house number, optionally snap its navigation point to the nearest segment (including non-drivable segments) via Turf.js, inherit the street name from the snapped segment or its nearest named connected segment, and apply configurable RPP auto-lock (<code>None</code> / <code>L1</code>–<code>L6</code>); press <b>Esc</b> or click <b>×</b> to cancel without creating an RPP<br>
+    + Added <b>Add Residential Point Place (RPP) similar to HN Pill</b> shortcut with a native-HN-style inline on-map house number input right at the clicked point: type the HN and press <b>Enter</b> to create the RPP with the house number, optionally snap its navigation point to the nearest segment (including non-drivable segments) via Turf.js, inherit the street name from the snapped segment or its nearest named connected segment, and apply configurable RPP auto-lock (<code>None</code> / <code>L1</code>–<code>L6</code>); press <b>Esc</b> or click <b>×</b> to cancel without creating an RPP<br>
     + Added <b>Snap Selected Venue Navpoint to Nearest Segment</b> shortcut to snap any selected venue/RPP's navigation point to the nearest segment (including non-drivable segments)<br>
     + Added a <b>Residential (RPP)</b> settings box in the sidebar tab with <b>Auto-lock</b>, <b>Snap to nearest segment</b>, <b>Add nearest street name</b>, and <b>Open edit address when RPP selected</b> options<br><br>
   2026.12.11.004
