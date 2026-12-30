@@ -171,8 +171,6 @@ You will need a userscript manager such as **Tampermonkey** (Chrome, Edge, Firef
 
 ## Documentation & Feedback
 
-* **Changelog:** [CHANGELOG.md](CHANGELOG.md)
-* **Release Notes:** [RELEASE_NOTES.md](RELEASE_NOTES.md)
 * **Feedback & Support:** [Greasy Fork Feedback](https://greasyfork.org/scripts/545278-wme-poi-shortcuts/feedback)
 * **Source Code:** [GitHub Repository](https://github.com/kid4rm90s/WME-POI-Shortcuts)
 
