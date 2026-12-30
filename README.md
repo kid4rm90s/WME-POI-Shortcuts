@@ -105,29 +105,29 @@ Injects clickable service icon toggles above the venue Services/Categories secti
 
 All 30 shortcuts are registered with WME's native shortcut manager and start unassigned (`null`). Bind your preferred keys in **WME Settings → Keyboard Shortcuts**.
 
-| Category | Shortcut Description | Shortcut ID |
-| --- | --- | --- |
-| **POI Slots** | POI Shortcut 1 – 10 *(updates dynamically with chosen category)* | `WMEPOI_poi1` – `WMEPOI_poi10` |
-| **Hazards** | Add Toll Booth | `WMEPOI_toll-booth` |
-| **Hazards** | Add Level Crossing | `WMEPOI_level-crossing` |
-| **Hazards** | Create School Zone | `WMEPOI_school-zone` |
-| **Hazards** | Create School Zone using Drawline | `WMEPOI_school-zone-line` |
-| **Hazards** | Create Sharp Curves | `WMEPOI_sharp-curves` |
-| **Hazards** | Create Complex Junctions | `WMEPOI_complex-junctions` |
-| **Hazards** | Create Multiple Lanes Merging | `WMEPOI_multiple-lanes-merging` |
-| **Hazards** | Create Raised Pedestrian Crossing | `WMEPOI_raised-crosswalk` |
-| **Hazards** | Create Pedestrian Crossing | `WMEPOI_highway-crosswalk` |
-| **Hazards** | Create Narrow Bridge | `WMEPOI_narrow-bridge` |
-| **Hazards** | Create Lane End (abrupt) | `WMEPOI_both-lanes-ending` |
-| **Hazards** | Create Shoulder End (abrupt) | `WMEPOI_both-shoulders-ending` |
-| **Map Comments** | Create Map Comment Area | `WMEPOI_mapcomment-area` |
-| **Map Comments** | Create Map Comment Area using Drawline | `WMEPOI_mapcomment-area-line` |
-| **RPP & Venues** | Add Residential Point Place (RPP) similar to HN Pill | `WMEPOI_add-rpp` |
-| **RPP & Venues** | Snap Selected Venue Navpoint to Nearest Segment | `WMEPOI_snap-navpoint` |
-| **RPP & Venues** | Convert OTHER to Residential (Copy Name to House Number) | `WMEPOI_convert-other-to-residential` |
-| **Hazard Conversions** | Replace Speed Bump with Raised Crossing | `WMEPOI_speedbump-to-crosswalk` |
-| **Hazard Conversions** | Replace Multiple Lanes Merging with Lane Ending | `WMEPOI_merge-to-lane-ending` |
-| **GLE** | Toggle Google Link Enhancer | `WMEPOI_toggle-gle` |
+| Category | Shortcut Description |
+| --- | --- |
+| **POI Slots** | POI Shortcut 1 – 10 *(updates dynamically with chosen category)* |
+| **Hazards** | Add Toll Booth |
+| **Hazards** | Add Level Crossing |
+| **Hazards** | Create School Zone |
+| **Hazards** | Create School Zone using Drawline |
+| **Hazards** | Create Sharp Curves |
+| **Hazards** | Create Complex Junctions |
+| **Hazards** | Create Multiple Lanes Merging |
+| **Hazards** | Create Raised Pedestrian Crossing |
+| **Hazards** | Create Pedestrian Crossing |
+| **Hazards** | Create Narrow Bridge |
+| **Hazards** | Create Lane End (abrupt) |
+| **Hazards** | Create Shoulder End (abrupt) |
+| **Map Comments** | Create Map Comment Area |
+| **Map Comments** | Create Map Comment Area using Drawline |
+| **RPP & Venues** | Add Residential Point Place (RPP) similar to HN Pill |
+| **RPP & Venues** | Snap Selected Venue Navpoint to Nearest Segment |
+| **RPP & Venues** | Convert OTHER to Residential (Copy Name to House Number) |
+| **Hazard Conversions** | Replace Speed Bump with Raised Crossing |
+| **Hazard Conversions** | Replace Multiple Lanes Merging with Lane Ending |
+| **GLE** | Toggle Google Link Enhancer |
 
 ## Sidebar Configuration
 
